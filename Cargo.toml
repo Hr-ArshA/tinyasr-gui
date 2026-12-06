@@ -1,0 +1,37 @@
+[package]
+name = "tinyasr-gui"
+version = "0.1.0"
+edition = "2024"
+authors = ["Hr-ArshA <https://github.com/Hr-ArshA>"]
+description = "Desktop voice-to-text & universal program dictation GUI powered by Rust, Tailwind CSS, and tinyasr."
+repository = "https://github.com/Hr-ArshA/tinyasr-gui"
+homepage = "https://github.com/Hr-ArshA/tinyasr-gui"
+license = "GPL-3.0-or-later"
+default-run = "tinyasr-gui"
+
+[[bin]]
+name = "tinyasr-gui"
+path = "src/main.rs"
+
+[dependencies]
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", branch = "main" }
+dioxus = { version = "0.7", features = ["desktop"] }
+encre-css = ">=0.14"
+cpal = ">=0.15"
+flate2 = "1.1"
+arboard = "3.7"
+x11rb = { version = "0.13", features = ["xtest", "xkb"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs = "6.0"
+anyhow = "1.0"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util"] }
+
+[profile.dev.package.tinyasr]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
