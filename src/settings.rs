@@ -1,5 +1,10 @@
+use crate::i18n::{UiLanguage, model_catalog_title, tr};
+use anyhow::{Context, Result, anyhow};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_REPO_URL: &str = "https://github.com/dkaraush/tinyasr";
@@ -13,17 +18,18 @@ pub enum TypingMode {
 }
 
 impl TypingMode {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, ui_lang: UiLanguage) -> &'static str {
+        let s = tr(ui_lang);
         match self {
-            Self::CommittedPhrases => "Finalized Phrases (Recommended — Clean & Safe)",
-            Self::LiveStreaming => "Live Streaming (Real-Time with Auto-Correction)",
+            Self::CommittedPhrases => s.typing_mode_commit,
+            Self::LiveStreaming => s.typing_mode_live,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InjectionMethod {
-    /// X11 XTest with dynamic Unicode keysym mapping (does not touch clipboard).
+    /// Direct Unicode keystrokes (does not touch clipboard).
     UnicodeKeysym,
     /// Temporarily sets clipboard, triggers paste (`Ctrl+V` / `Ctrl+Shift+V` in terminals), and restores clipboard.
     ClipboardPaste,
@@ -32,11 +38,12 @@ pub enum InjectionMethod {
 }
 
 impl InjectionMethod {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, ui_lang: UiLanguage) -> &'static str {
+        let s = tr(ui_lang);
         match self {
-            Self::UnicodeKeysym => "Direct Keyboard Typing (X11 Unicode Keysyms)",
-            Self::ClipboardPaste => "Instant Clipboard Paste (Ctrl+V — Best for RTL/CJK)",
-            Self::ClipboardOnly => "Copy to Clipboard Only (No Keystrokes)",
+            Self::UnicodeKeysym => s.injection_keysym,
+            Self::ClipboardPaste => s.injection_paste,
+            Self::ClipboardOnly => s.injection_clipboard,
         }
     }
 }
@@ -44,12 +51,16 @@ impl InjectionMethod {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
+    // Interface Language & Theme
+    pub ui_lang: UiLanguage,
+    pub dark_mode: bool,
+
     // Audio / Microphone
     pub selected_mic: Option<String>,
     pub mic_gain: f32,
     pub noise_gate_db: f32,
 
-    // Speech Recognition (tinyasr) & Model Repository
+    // Speech Recognition (tinyasr), Repository & Local User Models
     pub model_file: String,
     pub language: String,
     pub beam_size: usize,
@@ -57,6 +68,8 @@ pub struct AppSettings {
     pub low_cpu: bool,
     pub repo_url: String,
     pub custom_models_dir: String,
+    pub custom_model_paths: Vec<String>,
+    pub custom_vad_path: String,
 
     // Writing / Text Injection
     pub typing_mode: TypingMode,
@@ -71,7 +84,6 @@ pub struct AppSettings {
     pub hide_on_start_writing: bool,
     pub global_hotkey_enabled: bool,
     pub global_hotkey: String,
-    pub dark_mode: bool,
 }
 
 impl Default for AppSettings {
@@ -80,10 +92,11 @@ impl Default for AppSettings {
             .map(|n| n.get().clamp(1, 4))
             .unwrap_or(2);
         Self {
+            ui_lang: UiLanguage::En,
+            dark_mode: true,
             selected_mic: None,
             mic_gain: 1.0,
             noise_gate_db: -65.0,
-            // Empty on first run: user downloads their chosen model from GitHub first
             model_file: String::new(),
             language: "auto".to_string(),
             beam_size: tinyasr::DEFAULT_BEAM,
@@ -91,6 +104,8 @@ impl Default for AppSettings {
             low_cpu: false,
             repo_url: DEFAULT_REPO_URL.to_string(),
             custom_models_dir: String::new(),
+            custom_model_paths: Vec::new(),
+            custom_vad_path: String::new(),
             typing_mode: TypingMode::CommittedPhrases,
             injection_method: InjectionMethod::UnicodeKeysym,
             trailing_space: true,
@@ -101,7 +116,6 @@ impl Default for AppSettings {
             hide_on_start_writing: true,
             global_hotkey_enabled: true,
             global_hotkey: "Ctrl+Shift+Space".to_string(),
-            dark_mode: true,
         }
     }
 }
@@ -127,17 +141,18 @@ impl AppSettings {
             if parsed.repo_url.trim().is_empty() {
                 parsed.repo_url = DEFAULT_REPO_URL.to_string();
             }
-            // If `model_file` in old settings does not exist in the managed models dir, reset or pick an installed one
-            let dir = parsed.resolve_models_dir();
-            if !parsed.model_file.is_empty() && !model_exists_in(&dir, &parsed.model_file) {
-                parsed.model_file = first_installed_model(&dir).unwrap_or_default();
+            // Prune missing custom model paths? Keep valid files so temporary unmounts don't crash,
+            // or reset active model if no longer found.
+            parsed.custom_model_paths.retain(|p| !p.trim().is_empty());
+            if !parsed.model_file.is_empty() && parsed.resolve_asr_model_path().is_none() {
+                parsed.model_file = first_installed_model(&parsed).unwrap_or_default();
             }
             return parsed;
         }
         Self::default()
     }
 
-    pub fn save(&self) -> anyhow::Result<()> {
+    pub fn save(&self) -> Result<()> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -147,8 +162,6 @@ impl AppSettings {
         Ok(())
     }
 
-    /// Returns the dedicated app-data models folder (`~/.local/share/tinyasr-gui/models`),
-    /// which starts empty on first launch until the user downloads a model from GitHub.
     pub fn resolve_models_dir(&self) -> PathBuf {
         if !self.custom_models_dir.trim().is_empty() {
             return PathBuf::from(self.custom_models_dir.trim());
@@ -156,37 +169,123 @@ impl AppSettings {
         Self::default_managed_models_dir()
     }
 
-    pub fn has_selected_model_on_disk(&self) -> bool {
-        if self.model_file.trim().is_empty() {
-            return false;
+    /// Resolves the actual `.tzf` or `.tzf.gz` file path for `self.model_file`, supporting both
+    /// managed/directory filenames (`"en-fa.tzf"`) and direct local file paths (`/path/to/my.tzf.gz` or `.tzf`).
+    pub fn resolve_asr_model_path(&self) -> Option<PathBuf> {
+        let sel = self.model_file.trim();
+        if sel.is_empty() {
+            return None;
+        }
+        let direct = Path::new(sel);
+        if direct.is_file() {
+            return Some(direct.to_path_buf());
         }
         let dir = self.resolve_models_dir();
-        vad_exists_in(&dir) && model_exists_in(&dir, &self.model_file)
+        find_model_file_in_dir(&dir, sel)
     }
+
+    /// Resolves `silero_vad.onnx` or `silero_vad.onnx.gz` from:
+    /// 1. Explicit `custom_vad_path`
+    /// 2. Managed/configured `resolve_models_dir()`
+    /// 3. The parent directory of the selected external local `.tzf`/`.tzf.gz` model (side-by-side VAD)
+    pub fn resolve_vad_path(&self) -> Option<PathBuf> {
+        let custom = self.custom_vad_path.trim();
+        if !custom.is_empty() {
+            let p = Path::new(custom);
+            if p.is_file() {
+                return Some(p.to_path_buf());
+            }
+        }
+        let dir = self.resolve_models_dir();
+        if let Some(v) = find_vad_in_dir(&dir) {
+            return Some(v);
+        }
+        if let Some(asr_path) = self.resolve_asr_model_path()
+            && let Some(parent) = asr_path.parent()
+            && let Some(v) = find_vad_in_dir(parent)
+        {
+            return Some(v);
+        }
+        for ext_path in &self.custom_model_paths {
+            if let Some(parent) = Path::new(ext_path).parent()
+                && let Some(v) = find_vad_in_dir(parent)
+            {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    pub fn has_vad_available(&self) -> bool {
+        self.resolve_vad_path().is_some()
+    }
+
+    pub fn has_selected_model_on_disk(&self) -> bool {
+        self.resolve_asr_model_path().is_some() && self.resolve_vad_path().is_some()
+    }
+
+    pub fn active_model_display_name(&self) -> String {
+        let sel = self.model_file.trim();
+        if sel.is_empty() {
+            return String::new();
+        }
+        Path::new(sel)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| sel.to_string())
+    }
+}
+
+pub fn find_vad_in_dir(dir: &Path) -> Option<PathBuf> {
+    let plain = dir.join("silero_vad.onnx");
+    if plain.is_file() {
+        return Some(plain);
+    }
+    let gz = dir.join("silero_vad.onnx.gz");
+    if gz.is_file() {
+        return Some(gz);
+    }
+    None
 }
 
 pub fn vad_exists_in(dir: &Path) -> bool {
-    dir.join("silero_vad.onnx.gz").exists() || dir.join("silero_vad.onnx").exists()
+    find_vad_in_dir(dir).is_some()
+}
+
+pub fn find_model_file_in_dir(dir: &Path, model_file: &str) -> Option<PathBuf> {
+    let trimmed = model_file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exact = dir.join(trimmed);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let gz = dir.join(format!("{trimmed}.gz"));
+    if gz.is_file() {
+        return Some(gz);
+    }
+    if let Some(stripped) = trimmed.strip_suffix(".gz") {
+        let plain = dir.join(stripped);
+        if plain.is_file() {
+            return Some(plain);
+        }
+    }
+    None
 }
 
 pub fn model_exists_in(dir: &Path, model_file: &str) -> bool {
-    if model_file.trim().is_empty() {
-        return false;
-    }
-    dir.join(model_file).exists() || dir.join(format!("{model_file}.gz")).exists()
+    find_model_file_in_dir(dir, model_file).is_some()
 }
 
-pub fn first_installed_model(dir: &Path) -> Option<String> {
-    if !vad_exists_in(dir) {
-        return None;
-    }
-    discover_models(dir)
+pub fn first_installed_model(settings: &AppSettings) -> Option<String> {
+    discover_models_for_settings(settings)
         .into_iter()
         .find(|m| m.available_on_disk)
         .map(|m| m.file)
 }
 
-pub fn delete_model_from_disk(dir: &Path, model_file: &str) -> anyhow::Result<()> {
+pub fn delete_model_from_disk(dir: &Path, model_file: &str) -> Result<()> {
     let plain = dir.join(model_file);
     let gz = dir.join(format!("{model_file}.gz"));
     if plain.exists() {
@@ -199,23 +298,200 @@ pub fn delete_model_from_disk(dir: &Path, model_file: &str) -> anyhow::Result<()
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct LocalModelMetadata {
+    pub canonical_path: PathBuf,
+    pub file_name: String,
+    pub size_mb: f32,
+    pub format_version: String,
+    pub langs: Vec<String>,
+}
+
+/// Validates a local `.tzf` or `.tzf.gz` file on disk and inspects its header without unpacking full weights.
+pub fn inspect_local_tzf_file(path: &Path) -> Result<LocalModelMetadata> {
+    if !path.is_file() {
+        return Err(anyhow!("File does not exist: '{}'", path.display()));
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".tzf") && !lower.ends_with(".tzf.gz") {
+        return Err(anyhow!(
+            "Unsupported extension for '{file_name}': expected a .tzf or .tzf.gz model file"
+        ));
+    }
+
+    let meta = fs::metadata(path)
+        .with_context(|| format!("Cannot read metadata for '{}'", path.display()))?;
+    if meta.len() < 16 {
+        return Err(anyhow!(
+            "Model file '{}' is empty or truncated",
+            path.display()
+        ));
+    }
+    let size_mb = meta.len() as f32 / (1024.0 * 1024.0);
+
+    let mut f =
+        File::open(path).with_context(|| format!("Cannot open model file '{}'", path.display()))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)?;
+
+    // Read first 64 KiB of uncompressed TZF header to verify magic bytes & extract language tags
+    let mut header_buf = Vec::with_capacity(65536);
+    let f = File::open(path)?;
+    if magic == [0x1f, 0x8b] {
+        let decoder = GzDecoder::new(f);
+        decoder
+            .take(65536)
+            .read_to_end(&mut header_buf)
+            .with_context(|| format!("Invalid gzip stream in '{}'", path.display()))?;
+    } else {
+        f.take(65536).read_to_end(&mut header_buf)?;
+    }
+
+    let (format_version, langs) = parse_tzf_header_preview(&header_buf)
+        .with_context(|| format!("'{}' is not a valid TinyASR .tzf model", file_name))?;
+
+    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(LocalModelMetadata {
+        canonical_path,
+        file_name,
+        size_mb,
+        format_version,
+        langs,
+    })
+}
+
+/// Validates a local Silero VAD `.onnx` or `.onnx.gz` file.
+pub fn validate_local_vad_file(path: &Path) -> Result<PathBuf> {
+    if !path.is_file() {
+        return Err(anyhow!("VAD file does not exist: '{}'", path.display()));
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !name.ends_with(".onnx") && !name.ends_with(".onnx.gz") {
+        return Err(anyhow!("Expected a Silero VAD .onnx or .onnx.gz file"));
+    }
+    let raw = fs::read(path).with_context(|| format!("Failed reading '{}'", path.display()))?;
+    let onnx_bytes = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut dec = GzDecoder::new(&raw[..]);
+        let mut out = Vec::with_capacity(raw.len() * 2);
+        dec.read_to_end(&mut out)
+            .context("Invalid gzip archive for VAD file")?;
+        out
+    } else {
+        raw
+    };
+    tinyasr::Vad::from_onnx(&onnx_bytes)
+        .map_err(|e| anyhow!("Invalid Silero VAD ONNX model: {e}"))?;
+    Ok(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn parse_tzf_header_preview(buf: &[u8]) -> Result<(String, Vec<String>)> {
+    if buf.len() < 8 || &buf[0..3] != b"TZF" || !buf[3].is_ascii_digit() {
+        return Err(anyhow!("Missing TZF magic header (expected TZF1..TZF9)"));
+    }
+    let ver_digit = buf[3] - b'0';
+    let ver_str = String::from_utf8_lossy(&buf[0..4]).to_string();
+
+    // Attempt best-effort extraction of language codes from cfg + text tables
+    let mut pos = 4usize;
+    let read_u16 = |b: &[u8], p: &mut usize| -> Option<usize> {
+        let s = b.get(*p..*p + 2)?;
+        *p += 2;
+        Some(u16::from_le_bytes([s[0], s[1]]) as usize)
+    };
+    let read_u32 = |b: &[u8], p: &mut usize| -> Option<usize> {
+        let s = b.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+    };
+    let read_str = |b: &[u8], p: &mut usize| -> Option<String> {
+        let n = read_u16(b, p)?;
+        let s = b.get(*p..*p + n)?;
+        *p += n;
+        std::str::from_utf8(s).ok().map(String::from)
+    };
+
+    let mut langs = Vec::new();
+    if let Some(cfg_count) = read_u32(buf, &mut pos)
+        && cfg_count <= 4096
+    {
+        let mut cfg = BTreeMap::new();
+        let mut ok = true;
+        for _ in 0..cfg_count {
+            let Some(k) = read_str(buf, &mut pos) else {
+                ok = false;
+                break;
+            };
+            let Some(vs) = buf.get(pos..pos + 4) else {
+                ok = false;
+                break;
+            };
+            pos += 4;
+            cfg.insert(k, i32::from_le_bytes([vs[0], vs[1], vs[2], vs[3]]));
+        }
+        if ok
+            && ver_digit >= 3
+            && let Some(txt_count) = read_u32(buf, &mut pos)
+            && txt_count <= 4096
+        {
+            let mut text = BTreeMap::new();
+            for _ in 0..txt_count {
+                let Some(k) = read_str(buf, &mut pos) else {
+                    break;
+                };
+                let Some(v) = read_str(buf, &mut pos) else {
+                    break;
+                };
+                text.insert(k, v);
+            }
+            let n_langs = cfg.get("langs").copied().unwrap_or(16).clamp(0, 64) as usize;
+            for k in 0..n_langs {
+                if let Some(code) = text.get(&format!("lang.{k}"))
+                    && !code.is_empty()
+                {
+                    langs.push(code.clone());
+                }
+            }
+        }
+    }
+
+    Ok((ver_str, langs))
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelCatalogItem {
+    /// Identifier stored in `AppSettings::model_file` (catalog filename like `"en-fa.tzf"` or full local path).
     pub file: String,
+    pub display_file: String,
     pub title: String,
     pub langs: Vec<String>,
     pub size_mb: f32,
     pub available_on_disk: bool,
+    pub model_file_present: bool,
+    pub is_user_local: bool,
 }
 
+#[cfg(test)]
 pub fn discover_models(models_dir: &Path) -> Vec<ModelCatalogItem> {
-    let vad_ok = vad_exists_in(models_dir);
+    let temp = AppSettings {
+        custom_models_dir: models_dir.to_string_lossy().to_string(),
+        ..AppSettings::default()
+    };
+    discover_models_for_settings(&temp)
+}
+
+pub fn discover_models_for_settings(settings: &AppSettings) -> Vec<ModelCatalogItem> {
+    let ui_lang = settings.ui_lang;
+    let models_dir = settings.resolve_models_dir();
+    let global_vad_ok = settings.has_vad_available();
+
     let known: &[(&str, &str, &[&str], f32)] = &[
-        (
-            "en-fa.tzf",
-            "English & Persian (فارسی)",
-            &["en", "fa"],
-            28.7,
-        ),
+        ("en-fa.tzf", "English & Persian", &["en", "fa"], 28.7),
         (
             "en-ru-uk.tzf",
             "English, Russian & Ukrainian",
@@ -231,7 +507,7 @@ pub fn discover_models(models_dir: &Path) -> Vec<ModelCatalogItem> {
         ("fr-de.tzf", "French & German", &["fr", "de"], 30.8),
         (
             "ar.tzf",
-            "Arabic (Standard + 11 Dialects)",
+            "Arabic (Standard & 11 dialects)",
             &[
                 "ar",
                 "ar-EG",
@@ -272,90 +548,177 @@ pub fn discover_models(models_dir: &Path) -> Vec<ModelCatalogItem> {
     ];
 
     let mut out = Vec::new();
-    for &(file, title, langs, size_mb) in known {
-        let available = vad_ok && model_exists_in(models_dir, file);
-        out.push(ModelCatalogItem {
-            file: file.to_string(),
-            title: title.to_string(),
-            langs: langs.iter().map(|s| (*s).to_string()).collect(),
-            size_mb,
-            available_on_disk: available,
-        });
+
+    // 1. User-linked local `.tzf` / `.tzf.gz` files from anywhere on disk (shown first for quick access)
+    for path_str in &settings.custom_model_paths {
+        let p = Path::new(path_str);
+        if !p.is_file() {
+            continue;
+        }
+        let info = inspect_local_tzf_file(p).ok();
+        let file_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path_str.clone());
+        let size_mb = info
+            .as_ref()
+            .map(|i| i.size_mb)
+            .or_else(|| fs::metadata(p).ok().map(|m| m.len() as f32 / 1_048_576.0))
+            .unwrap_or(0.0);
+        let langs = info.map(|i| i.langs).unwrap_or_default();
+        let side_vad = p.parent().is_some_and(vad_exists_in);
+        let ready = global_vad_ok || side_vad;
+
+        let title = match ui_lang {
+            UiLanguage::En => format!("Local model · {file_name}"),
+            UiLanguage::Fa => format!("مدل محلی · {file_name}"),
+        };
+
+        if !out.iter().any(|m: &ModelCatalogItem| m.file == *path_str) {
+            out.push(ModelCatalogItem {
+                file: path_str.clone(),
+                display_file: path_str.clone(),
+                title,
+                langs,
+                size_mb,
+                available_on_disk: ready,
+                model_file_present: true,
+                is_user_local: true,
+            });
+        }
     }
 
-    if let Ok(entries) = fs::read_dir(models_dir) {
-        for entry in entries.flatten() {
+    // 2. Any custom `.tzf` / `.tzf.gz` files placed directly inside `models_dir`
+    if let Ok(entries) = fs::read_dir(&models_dir) {
+        let mut dir_files: Vec<_> = entries.flatten().collect();
+        dir_files.sort_by_key(|e| e.file_name());
+        for entry in dir_files {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
-            let base = if let Some(stripped) = name.strip_suffix(".tzf.gz") {
-                Some(format!("{stripped}.tzf"))
-            } else if name.ends_with(".tzf") {
-                Some(name)
+            let lower = name.to_ascii_lowercase();
+            let base = if lower.ends_with(".tzf.gz") {
+                Some(format!("{}.tzf", &name[..name.len() - 7]))
+            } else if lower.ends_with(".tzf") {
+                Some(name.clone())
             } else {
                 None
             };
             if let Some(base_file) = base
+                && !known.iter().any(|(k, _, _, _)| *k == base_file)
                 && !out.iter().any(|m| m.file == base_file)
             {
-                let size_mb = entry
-                    .metadata()
-                    .map(|m| m.len() as f32 / (1024.0 * 1024.0))
+                let info = inspect_local_tzf_file(&path).ok();
+                let size_mb = info
+                    .as_ref()
+                    .map(|i| i.size_mb)
+                    .or_else(|| entry.metadata().ok().map(|m| m.len() as f32 / 1_048_576.0))
                     .unwrap_or(0.0);
+                let langs = info.map(|i| i.langs).unwrap_or_default();
+                let title = match ui_lang {
+                    UiLanguage::En => format!("Local model · {base_file}"),
+                    UiLanguage::Fa => format!("مدل محلی · {base_file}"),
+                };
                 out.push(ModelCatalogItem {
-                    file: base_file.clone(),
-                    title: format!("Custom Model ({base_file})"),
-                    langs: vec![],
+                    file: base_file,
+                    display_file: name,
+                    title,
+                    langs,
                     size_mb,
-                    available_on_disk: vad_ok,
+                    available_on_disk: global_vad_ok,
+                    model_file_present: true,
+                    is_user_local: true,
                 });
             }
         }
     }
 
+    // 3. Official downloadable catalog models
+    for &(file, fallback_title, langs, size_mb) in known {
+        let present = model_exists_in(&models_dir, file);
+        let available = global_vad_ok && present;
+        let title = model_catalog_title(file, ui_lang)
+            .unwrap_or(fallback_title)
+            .to_string();
+        out.push(ModelCatalogItem {
+            file: file.to_string(),
+            display_file: format!("{file}.gz"),
+            title,
+            langs: langs.iter().map(|s| (*s).to_string()).collect(),
+            size_mb,
+            available_on_disk: available,
+            model_file_present: present,
+            is_user_local: false,
+        });
+    }
+
     out
 }
 
-pub fn language_display_name(code: &str) -> String {
-    if code.eq_ignore_ascii_case("auto") || code.is_empty() {
-        return "Auto-Detect (Model Languages)".to_string();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    fn build_minimal_tzf4_bytes(langs: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"TZF4");
+        // cfg count = 1 ("langs" = langs.len())
+        b.extend_from_slice(&1u32.to_le_bytes());
+        let k = b"langs";
+        b.extend_from_slice(&(k.len() as u16).to_le_bytes());
+        b.extend_from_slice(k);
+        b.extend_from_slice(&(langs.len() as i32).to_le_bytes());
+
+        // text count = langs.len()
+        b.extend_from_slice(&(langs.len() as u32).to_le_bytes());
+        for (idx, code) in langs.iter().enumerate() {
+            let tk = format!("lang.{idx}");
+            b.extend_from_slice(&(tk.len() as u16).to_le_bytes());
+            b.extend_from_slice(tk.as_bytes());
+            b.extend_from_slice(&(code.len() as u16).to_le_bytes());
+            b.extend_from_slice(code.as_bytes());
+        }
+        // 0 tensors
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b
     }
-    let lower = code.to_ascii_lowercase();
-    let (base, sub) = match lower.split_once('-') {
-        Some((b, s)) => (b, Some(s)),
-        None => match lower.split_once('_') {
-            Some((b, s)) => (b, Some(s)),
-            None => (lower.as_str(), None),
-        },
-    };
-    let name = match base {
-        "en" => "English",
-        "fa" => "Persian (فارسی)",
-        "ru" => "Russian (Русский)",
-        "uk" => "Ukrainian (Українська)",
-        "es" => "Spanish (Español)",
-        "it" => "Italian (Italiano)",
-        "pt" => "Portuguese (Português)",
-        "fr" => "French (Français)",
-        "de" => "German (Deutsch)",
-        "ar" => "Arabic (العربية)",
-        "zh" => "Chinese (中文)",
-        "tr" => "Turkish (Türkçe)",
-        "az" => "Azerbaijani (Azərbaycan)",
-        "hi" => "Hindi (हिन्दी)",
-        "mr" => "Marathi (मराठी)",
-        "ur" => "Urdu (اردو)",
-        "id" => "Indonesian",
-        "ms" => "Malay",
-        "uz" => "Uzbek (Oʻzbekcha)",
-        "km" => "Khmer (ខ្មែរ)",
-        _ => code,
-    };
-    match sub {
-        Some("hans") => format!("{name} — Simplified"),
-        Some("hant") => format!("{name} — Traditional"),
-        Some("latn") => format!("{name} — Latin"),
-        Some("cyrl") | Some("cyrillic") => format!("{name} — Cyrillic"),
-        Some("deva") => format!("{name} — Devanagari"),
-        Some(other) => format!("{name} ({})", other.to_uppercase()),
-        None => name.to_string(),
+
+    #[test]
+    fn inspects_plain_tzf_and_gzipped_tzf_gz_local_models() {
+        let dir = std::env::temp_dir().join(format!("tinyasr-local-mdl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let raw_tzf = build_minimal_tzf4_bytes(&["fa", "en"]);
+        let plain_path = dir.join("custom-fa-en.tzf");
+        fs::write(&plain_path, &raw_tzf).unwrap();
+
+        let gz_path = dir.join("custom-compressed.tzf.gz");
+        {
+            let f = File::create(&gz_path).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            enc.write_all(&raw_tzf).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let meta_plain = inspect_local_tzf_file(&plain_path).unwrap();
+        assert_eq!(meta_plain.format_version, "TZF4");
+        assert_eq!(meta_plain.langs, vec!["fa".to_string(), "en".to_string()]);
+
+        let meta_gz = inspect_local_tzf_file(&gz_path).unwrap();
+        assert_eq!(meta_gz.format_version, "TZF4");
+        assert_eq!(meta_gz.langs, vec!["fa".to_string(), "en".to_string()]);
+
+        // Invalid file is rejected cleanly
+        let bad_path = dir.join("not-a-model.tzf");
+        fs::write(&bad_path, b"hello world not a tzf header").unwrap();
+        assert!(inspect_local_tzf_file(&bad_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

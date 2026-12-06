@@ -1,30 +1,26 @@
 # TinyASR Studio (`tinyasr-gui`)
 
-**TinyASR Studio** is a lightweight, 100% offline desktop **Voice-to-Text & Universal Dictation** application built in **Rust** using **Dioxus Desktop** and **Pure-Rust Tailwind CSS (`encre-css`)**, powered by the [`tinyasr`](https://github.com/dkaraush/tinyasr) on-device speech recognition engine.
+**TinyASR Studio** is an offline desktop voice-to-text and universal dictation application built in Rust using Dioxus Desktop and `encre-css`, powered by the [`tinyasr`](https://github.com/dkaraush/tinyasr) speech recognition engine.
 
-Select your microphone, download quantized multilingual speech models on demand, minimize the app to your **System Tray**, and click **Start Writing in Any Program** to dictate text directly into any active desktop application (browsers, code editors, chat apps, terminals, and office suites).
-
----
-
-## Features
-
-- **100% On-Device Privacy**: No audio ever leaves your machine. Speech recognition runs locally on CPU with quantized `int4`/`int8` Zipformer2 SIMD inference and neural Silero VAD.
-- **Zero Bundled Models on First Launch**: Ships without heavy model binaries in the repository. On first run, open **Models & Languages** and download any multilingual `.tzf.gz` model (plus Silero VAD) directly from [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) with live download progress, speed, and cancellation.
-- **Write in Any Program**:
-  - **Layout-Independent X11 Unicode Typing**: Types English, Persian (`فارسی`), Russian, Ukrainian, Arabic, Chinese, European languages, and punctuation directly into the active window regardless of your current OS keyboard layout.
-  - **Clipboard Paste Mode**: Optional instant `Ctrl+V` (and automatic `Ctrl+Shift+V` detection for terminals) with automatic clipboard preservation.
-  - **Two Dictation Modes**: Choose between **Finalized Phrases** (punctuated & capitalized at pauses) or **Live Streaming** (real-time words refined via smart `BackSpace` diffing).
-- **System Tray Integration**:
-  - Closing the window (`[×]`) keeps TinyASR Studio running quietly in the system tray.
-  - Toggle **`● Start Writing in Any Program` / `■ Stop Writing`**, switch microphones or speech models, reopen settings, or quit directly from the tray menu.
-  - Optional global keyboard shortcut (default `Ctrl+Shift+Space`).
-- **Pure-Rust Tailwind UI**: Modern Dark & Light themes compiled at runtime via `encre-css` (no Node.js, npm, or external CSS build toolchain required).
+**استودیو TinyASR** یک نرم‌افزار دسکتاپ کاملاً آفلاین برای تبدیل گفتار به نوشتار و تایپ صوتی در تمامی برنامه‌ها است که از رابط دوزبانه **فارسی و انگلیسی** و بارگذاری مستقیم مدل‌های محلی (`.tzf` و `.tzf.gz`) پشتیبانی می‌کند.
 
 ---
 
-## System Prerequisites (Linux / X11)
+## Key Capabilities
 
-Make sure standard GTK3, WebKit2GTK 4.1, AppIndicator, ALSA, and OpenSSL development headers are installed:
+- **100% On-Device Inference**: Speech recognition runs locally on CPU using quantized `int4`/`int8` Zipformer2 SIMD inference and neural Silero VAD. No audio leaves your machine.
+- **Bilingual Interface (English & فارسی)**: Instant switch between English (`LTR`) and Persian (`RTL`) across the workspace and system tray menu.
+- **Local & Remote Models (`.tzf` & `.tzf.gz`)**:
+  - Load your own local `.tzf` or `.tzf.gz` model files (plus local `silero_vad.onnx` / `.onnx.gz` or custom model directories) directly from disk with header validation and automatic language metadata detection.
+  - Or download quantized multilingual models on demand from [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) with live progress and cancellation.
+- **Write in Active Applications**:
+  - Direct layout-independent Unicode typing (X11 `XTest`, Wayland `wtype` fallback, Win32 `SendInput`) or instant clipboard paste (`Ctrl+V` / `Ctrl+Shift+V` in terminals, `Cmd+V` on macOS) with clipboard restoration.
+  - Supports both **Finalized Phrases** (committed at pauses) and **Live Streaming** (incremental words refined via `BackSpace` diffing).
+- **System Tray & Global Shortcut**: Keep TinyASR running quietly in the tray, switch microphones or models from the tray menu, and toggle dictation anywhere via keyboard shortcut (`Ctrl+Shift+Space`).
+
+---
+
+## System Prerequisites (Linux)
 
 - **Arch Linux / Manjaro**:
   ```bash
@@ -38,51 +34,42 @@ Make sure standard GTK3, WebKit2GTK 4.1, AppIndicator, ALSA, and OpenSSL develop
   ```bash
   sudo dnf install webkit2gtk4.1-devel gtk3-devel libayatana-appindicator-gtk3-devel alsa-lib-devel openssl-devel pkgconf-pkg-config
   ```
+- *Optional on native Wayland*: install `wtype` for direct Wayland virtual-keyboard text injection alongside XWayland/clipboard modes.
 
 ---
 
-## Building & Running
-
-Cargo automatically fetches and links the core [`tinyasr`](https://github.com/dkaraush/tinyasr) library from GitHub:
+## Building & Testing
 
 ```bash
-# Clone this repository
 git clone https://github.com/Hr-ArshA/tinyasr-gui.git
 cd tinyasr-gui
 
-# Run in development mode (tinyasr inference is pre-configured with opt-level = 3)
+# Run in development mode
 cargo run
 
-# Or build an optimized release binary
+# Run unit tests & lints
+cargo test
+cargo clippy --all-targets -- -D warnings
+
+# Build optimized release binary
 cargo build --release
 ./target/release/tinyasr-gui
 ```
 
----
-
-## Quick Start Guide
-
-1. **Download a Model**: Launch `tinyasr-gui` and click **⬇ Download Model** on the welcome card (or inside the **Models & Languages** tab) to download a model such as `en-fa.tzf` (English & Persian) or `en-ru-uk.tzf` (English, Russian & Ukrainian). Models are stored locally in `~/.local/share/tinyasr-gui/models/`.
-2. **Select Your Microphone**: Open **Microphone & Audio** to choose your input device and adjust pre-amp gain if needed. Use **🎙 Test Mic Here** in **Dictation Studio** to preview live audio levels and transcription.
-3. **Dictate Anywhere**:
-   - Close `[×]` or hide the window to the **System Tray**.
-   - Focus any text field in any program and click **`● Start Writing in Any Program`** in the System Tray menu (or press `Ctrl+Shift+Space`) to start dictating text directly into that window.
-
-Settings are saved automatically in `~/.config/tinyasr-gui/settings.json`.
+Settings are stored in `~/.config/tinyasr-gui/settings.json` and managed models default to `~/.local/share/tinyasr-gui/models/`.
 
 ---
 
-## Credits & Links
+## Continuous Integration & Releases
 
-- **GUI Application Author**: [**Hr-ArshA**](https://github.com/Hr-ArshA)
-- **Core ASR Engine & Speech Models**: [**dkaraush/tinyasr**](https://github.com/dkaraush/tinyasr) (Zipformer2 transducer runtime & quantized `.tzf` models; Silero VAD)
-
-This repository contains **only the GUI application**. The `tinyasr` engine source code is **not** vendored or copied here — it is referenced as a Git dependency in [`Cargo.toml`](Cargo.toml) and fetched from upstream by Cargo at build time. Please report engine/model issues to the [upstream project](https://github.com/dkaraush/tinyasr).
-
-Both links are also available inside the app on the **ℹ️ About** page.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Runs `rustfmt`, `clippy`, and `cargo test` across Linux (`xvfb`), Windows, and macOS on pushes and pull requests.
+- [`.github/workflows/release.yml`](.github/workflows/release.yml): Builds release artifacts for Linux (`x86_64` & `aarch64` `.tar.gz` + `.deb`), Windows (`x86_64` `.zip`), and macOS (`aarch64` & `x86_64` `.app` / `.dmg` / `.tar.gz`) on `v*` tags or manual dispatch.
 
 ---
 
-## License
+## Credits & License
 
-**TinyASR Studio (`tinyasr-gui`)** is free and open-source software licensed under the **[GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE)**, matching the license of the upstream [`tinyasr`](https://github.com/dkaraush/tinyasr) engine and models.
+- **GUI Application Author**: [Hr-ArshA](https://github.com/Hr-ArshA)
+- **Speech Recognition Engine & Models**: [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr)
+
+Licensed under the **[GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE)**.

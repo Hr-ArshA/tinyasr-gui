@@ -88,7 +88,7 @@ pub enum EngineCommand {
     Start(SessionMode),
     Stop,
     ToggleWriteExternal,
-    UpdateSettings(AppSettings),
+    UpdateSettings(Box<AppSettings>),
     ClearTranscript,
     Shutdown,
 }
@@ -137,10 +137,7 @@ impl EngineHandle {
     }
 
     pub fn read_snapshot(&self) -> EngineSnapshot {
-        self.snapshot
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn current_rms_db(&self) -> (f32, f32) {
@@ -150,7 +147,6 @@ impl EngineHandle {
         } else {
             (20.0 * rms.log10()).clamp(-80.0, 0.0)
         };
-        // Normalized 0..=1 meter value mapping -60 dBFS..0 dBFS
         let pct = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         (db, pct)
     }
@@ -158,33 +154,19 @@ impl EngineHandle {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedModelKey {
-    models_dir: PathBuf,
-    model_file: String,
+    asr_path: PathBuf,
+    vad_path: PathBuf,
     threads: usize,
 }
 
-fn read_maybe_gzip(path_base: &Path) -> Result<Vec<u8>> {
-    let gz_path = PathBuf::from(format!("{}.gz", path_base.display()));
-    let chosen = if path_base.exists() {
-        path_base.to_path_buf()
-    } else if gz_path.exists() {
-        gz_path
-    } else {
-        return Err(anyhow!(
-            "Model file not found: checked '{}' and '{}'",
-            path_base.display(),
-            gz_path.display()
-        ));
-    };
-
-    let raw =
-        fs::read(&chosen).with_context(|| format!("Failed reading '{}'", chosen.display()))?;
+fn read_maybe_gzip_exact(path: &Path) -> Result<Vec<u8>> {
+    let raw = fs::read(path).with_context(|| format!("Failed reading '{}'", path.display()))?;
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         let mut decoder = GzDecoder::new(&raw[..]);
         let mut unpacked = Vec::with_capacity(raw.len() * 2);
         decoder
             .read_to_end(&mut unpacked)
-            .with_context(|| format!("Failed gunzipping '{}'", chosen.display()))?;
+            .with_context(|| format!("Failed gunzipping '{}'", path.display()))?;
         Ok(unpacked)
     } else {
         Ok(raw)
@@ -196,10 +178,19 @@ fn ensure_models_loaded(
     settings: &AppSettings,
     snapshot: &Arc<RwLock<EngineSnapshot>>,
 ) -> Result<()> {
-    let models_dir = settings.resolve_models_dir();
+    let asr_path = settings.resolve_asr_model_path().ok_or_else(|| {
+        anyhow!(
+            "Selected speech model '{}' not found on disk",
+            settings.model_file
+        )
+    })?;
+    let vad_path = settings
+        .resolve_vad_path()
+        .ok_or_else(|| anyhow!("Silero VAD (silero_vad.onnx / .gz) not found"))?;
+
     let want = LoadedModelKey {
-        models_dir: models_dir.clone(),
-        model_file: settings.model_file.clone(),
+        asr_path: asr_path.clone(),
+        vad_path: vad_path.clone(),
         threads: settings.threads.max(1),
     };
 
@@ -209,13 +200,14 @@ fn ensure_models_loaded(
         return Ok(());
     }
 
+    let display_name = settings.active_model_display_name();
     if let Ok(mut s) = snapshot.write() {
-        s.status = EngineStatus::LoadingModel(settings.model_file.clone());
+        s.status = EngineStatus::LoadingModel(display_name);
     }
 
     let t0 = Instant::now();
-    let vad_bytes = read_maybe_gzip(&models_dir.join("silero_vad.onnx"))?;
-    let asr_bytes = read_maybe_gzip(&models_dir.join(&settings.model_file))?;
+    let vad_bytes = read_maybe_gzip_exact(&vad_path)?;
+    let asr_bytes = read_maybe_gzip_exact(&asr_path)?;
 
     let mut models = tinyasr::Models::load(tinyasr::Files {
         asr: &asr_bytes,
@@ -256,7 +248,6 @@ fn engine_worker_loop(
     let mut injector = DictationInjector::new();
 
     loop {
-        // Periodically refresh active window info even while idle so UI shows live target window
         let cmd = match cmd_rx.recv_timeout(Duration::from_millis(350)) {
             Ok(c) => c,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -317,9 +308,11 @@ fn engine_worker_loop(
                 }
             }
             EngineCommand::UpdateSettings(new_settings) => {
+                let new_settings = *new_settings;
                 let model_changed = new_settings.model_file != settings.model_file
                     || new_settings.threads != settings.threads
-                    || new_settings.custom_models_dir != settings.custom_models_dir;
+                    || new_settings.custom_models_dir != settings.custom_models_dir
+                    || new_settings.custom_vad_path != settings.custom_vad_path;
                 audio_params.set_gain_and_gate(new_settings.mic_gain, new_settings.noise_gate_db);
                 settings = new_settings;
                 if !settings.has_selected_model_on_disk() {
@@ -407,7 +400,6 @@ fn run_active_session(
         Some(pcm_tx),
     )?;
 
-    // Build language slice for `tinyasr::Session::new`
     let lang_owned: Vec<String> =
         if settings.language.eq_ignore_ascii_case("auto") || settings.language.trim().is_empty() {
             Vec::new()
@@ -442,7 +434,6 @@ fn run_active_session(
         s.active_window = injector.active_window();
     }
 
-    // Small settle delay when starting external writing from tray menu so X11 menu grab releases focus cleanly
     if mode == SessionMode::WriteExternal {
         thread::sleep(Duration::from_millis(90));
     }
@@ -452,7 +443,6 @@ fn run_active_session(
     let mut exit_reason = LoopExit::Stopped;
 
     loop {
-        // Check control commands first without blocking
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCommand::PreloadModel => {}
@@ -508,13 +498,15 @@ fn run_active_session(
                     }
                 }
                 EngineCommand::UpdateSettings(new_settings) => {
+                    let new_settings = *new_settings;
                     let requires_restart = new_settings.selected_mic != settings.selected_mic
                         || new_settings.model_file != settings.model_file
                         || new_settings.language != settings.language
                         || new_settings.beam_size != settings.beam_size
                         || new_settings.threads != settings.threads
                         || new_settings.low_cpu != settings.low_cpu
-                        || new_settings.custom_models_dir != settings.custom_models_dir;
+                        || new_settings.custom_models_dir != settings.custom_models_dir
+                        || new_settings.custom_vad_path != settings.custom_vad_path;
 
                     audio_params
                         .set_gain_and_gate(new_settings.mic_gain, new_settings.noise_gate_db);
@@ -562,7 +554,6 @@ fn run_active_session(
             }
         }
 
-        // Receive audio chunk (up to 35 ms wait) and batch any queued chunks for minimal decode overhead
         match pcm_rx.recv_timeout(Duration::from_millis(35)) {
             Ok(mut batch) => {
                 while let Ok(more) = pcm_rx.try_recv() {
@@ -702,6 +693,23 @@ fn handle_asr_events(
                         let drop_n = s.segments.len() - 200;
                         s.segments.drain(..drop_n);
                     }
+                }
+            }
+            tinyasr::Event::Replace(words) => {
+                let text = format_words(words, settings.strip_trailing_period);
+                if text.is_empty() {
+                    continue;
+                }
+                let secs = started_at.elapsed().as_secs();
+                let stamp = format!("{:02}:{:02}", secs / 60, secs % 60);
+                if let Ok(mut s) = snapshot.write() {
+                    s.partial_open.clear();
+                    s.partial_tail.clear();
+                    s.segments = vec![TranscriptSegment {
+                        text,
+                        lang: current_lang.to_string(),
+                        timestamp_label: stamp,
+                    }];
                 }
             }
             tinyasr::Event::Language(lang) => {

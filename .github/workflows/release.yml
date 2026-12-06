@@ -1,0 +1,221 @@
+name: Build & Release Multi-Platform Versions
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for artifacts (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            deb_arch: ""
+          - label: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            deb_arch: ""
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            deb_arch: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="0.1.0"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libasound2-dev \
+            libssl-dev \
+            pkg-config \
+            build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry & target build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.label }}-${{ matrix.target }}
+
+      - name: Build optimized release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Linux (.tar.gz & .deb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VER="${{ steps.meta.outputs.version }}"
+          BIN="target/${{ matrix.target }}/release/tinyasr-gui"
+          strip "$BIN" || true
+
+          # 1. Portable tar.gz
+          STAGE="stage-${{ matrix.label }}"
+          mkdir -p "$STAGE"
+          cp "$BIN" README.md LICENSE "$STAGE/"
+          tar -C "$STAGE" -czf "dist/tinyasr-gui-${VER}-${{ matrix.label }}.tar.gz" .
+
+          # 2. Debian / Ubuntu .deb package
+          DEB_ROOT="deb-root"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications"
+          cp "$BIN" "$DEB_ROOT/usr/bin/tinyasr-gui"
+          chmod 0755 "$DEB_ROOT/usr/bin/tinyasr-gui"
+
+          cat > "$DEB_ROOT/usr/share/applications/tinyasr-gui.desktop" << 'EOF'
+          [Desktop Entry]
+          Name=TinyASR Studio
+          Comment=Offline Voice-to-Text & Universal Dictation
+          Exec=tinyasr-gui
+          Terminal=false
+          Type=Application
+          Categories=AudioVideo;Utility;Accessibility;
+          EOF
+
+          cat > "$DEB_ROOT/DEBIAN/control" << EOF
+          Package: tinyasr-gui
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1, libasound2t64 | libasound2
+          Maintainer: Hr-ArshA <https://github.com/Hr-ArshA>
+          Description: Offline Desktop Voice-to-Text and Universal Dictation GUI
+          EOF
+
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/tinyasr-gui_${VER}_${{ matrix.deb_arch }}.deb"
+
+      - name: Package Windows (.zip)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage-win
+          VER="${{ steps.meta.outputs.version }}"
+          cp "target/${{ matrix.target }}/release/tinyasr-gui.exe" README.md LICENSE stage-win/
+          7z a -tzip "dist/tinyasr-gui-${VER}-${{ matrix.label }}.zip" ./stage-win/*
+
+      - name: Package macOS (.app bundle, .dmg & .tar.gz)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VER="${{ steps.meta.outputs.version }}"
+          APP_DIR="stage-mac/TinyASR Studio.app/Contents"
+          mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
+          cp "target/${{ matrix.target }}/release/tinyasr-gui" "$APP_DIR/MacOS/tinyasr-gui"
+          chmod +x "$APP_DIR/MacOS/tinyasr-gui"
+
+          cat > "$APP_DIR/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDisplayName</key>
+              <string>TinyASR Studio</string>
+              <key>CFBundleExecutable</key>
+              <string>tinyasr-gui</string>
+              <key>CFBundleIdentifier</key>
+              <string>io.github.hr-arsha.tinyasr-gui</string>
+              <key>CFBundleName</key>
+              <string>TinyASR Studio</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VER}</string>
+              <key>CFBundleVersion</key>
+              <string>${VER}</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>11.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSMicrophoneUsageDescription</key>
+              <string>TinyASR Studio requires microphone access for on-device offline speech recognition.</string>
+          </dict>
+          </plist>
+          EOF
+
+          tar -C stage-mac -czf "dist/tinyasr-gui-${VER}-${{ matrix.label }}.tar.gz" "TinyASR Studio.app"
+          hdiutil create -volname "TinyASR Studio" -srcfolder "stage-mac/TinyASR Studio.app" \
+            -ov -format UDZO "dist/tinyasr-gui-${VER}-${{ matrix.label }}.dmg"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

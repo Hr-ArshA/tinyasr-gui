@@ -1,6 +1,12 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 mod audio;
 mod downloader;
 mod engine;
+mod i18n;
 mod icon;
 mod settings;
 mod typer;
@@ -24,24 +30,25 @@ fn build_tailwind_head() -> String {
             width: 100%;
             height: 100%;
             overflow: hidden;
+            font-family: "Inter", "Vazirmatn", "IRANSansX", "IRANSans", "Noto Sans Arabic", "Noto Naskh Arabic", "Segoe UI", "Tahoma", system-ui, -apple-system, sans-serif;
+            -webkit-font-smoothing: antialiased;
         }
-        select, option, optgroup {
-            background-color: #0f172a;
-            color: #f8fafc;
+        .grid-cols-24 {
+            grid-template-columns: repeat(24, minmax(0, 1fr));
         }
         ::-webkit-scrollbar {
-            width: 7px;
-            height: 7px;
+            width: 6px;
+            height: 6px;
         }
         ::-webkit-scrollbar-track {
             background: transparent;
         }
         ::-webkit-scrollbar-thumb {
-            background: rgba(100, 116, 139, 0.35);
+            background: rgba(113, 113, 122, 0.35);
             border-radius: 9999px;
         }
         ::-webkit-scrollbar-thumb:hover {
-            background: rgba(100, 116, 139, 0.6);
+            background: rgba(113, 113, 122, 0.6);
         }
     "#;
     format!("<style>{tailwind_css}\n{custom_css}</style>")
@@ -50,10 +57,6 @@ fn build_tailwind_head() -> String {
 fn configure_linux_webkit_env() {
     #[cfg(target_os = "linux")]
     {
-        // Dioxus Desktop only sets WEBKIT_DISABLE_DMABUF_RENDERER=1 on Wayland,
-        // but WebKit2GTK 4.1 also renders a blank window on X11 with NVIDIA drivers
-        // (and certain Mesa/EGL configs) unless DMA-BUF / hardware compositing is disabled
-        // before GTK & WebKit initialize.
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
             // SAFETY: called at the very start of `main` before any threads are spawned.
             unsafe {
@@ -81,7 +84,7 @@ fn main() {
     let win_icon = WindowIcon::from_rgba(win_rgba, 64, 64).ok();
 
     let mut win_builder = WindowBuilder::new()
-        .with_title("TinyASR Studio — Voice to Text")
+        .with_title("TinyASR Studio")
         .with_inner_size(LogicalSize::new(1000.0, 700.0))
         .with_min_inner_size(LogicalSize::new(780.0, 540.0))
         .with_visible(!initial_settings.start_minimized);
@@ -120,15 +123,30 @@ fn main() {
 mod tests {
     use super::*;
     use crate::engine::{EngineCommand, EngineStatus};
+    use crate::i18n::{UiLanguage, language_display_name_i18n, tr};
     use crate::settings::discover_models;
 
     #[test]
-    fn tailwind_css_generator_emits_expected_utilities() {
+    fn tailwind_css_generator_emits_unslopped_design_tokens() {
         let head = build_tailwind_head();
         assert!(head.contains("<style>"));
-        assert!(head.contains(".bg-indigo-600"));
-        assert!(head.contains(".bg-slate-950"));
-        assert!(head.contains(".rounded-2xl"));
+        assert!(head.contains(".bg-zinc-950"));
+        assert!(head.contains(".bg-teal-600"));
+        assert!(head.contains(".rounded-xl"));
+        assert!(!head.contains(".bg-indigo-600"));
+    }
+
+    #[test]
+    fn bilingual_i18n_supports_english_and_farsi_rtl() {
+        assert!(!UiLanguage::En.is_rtl());
+        assert_eq!(UiLanguage::En.dir(), "ltr");
+        assert!(UiLanguage::Fa.is_rtl());
+        assert_eq!(UiLanguage::Fa.dir(), "rtl");
+        assert_eq!(UiLanguage::En.toggle(), UiLanguage::Fa);
+
+        assert_eq!(tr(UiLanguage::En).nav_studio, "Studio");
+        assert_eq!(tr(UiLanguage::Fa).nav_studio, "استودیو");
+        assert_eq!(language_display_name_i18n("fa", UiLanguage::Fa), "فارسی");
     }
 
     #[test]
@@ -144,7 +162,10 @@ mod tests {
         assert!(empty_catalog.iter().all(|m| !m.available_on_disk));
 
         let engine = EngineHandle::spawn(s_empty);
-        assert_eq!(engine.read_snapshot().status, EngineStatus::NoModelInstalled);
+        assert_eq!(
+            engine.read_snapshot().status,
+            EngineStatus::NoModelInstalled
+        );
         engine.send(EngineCommand::Shutdown);
     }
 }

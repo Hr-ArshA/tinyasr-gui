@@ -1,10 +1,12 @@
 use crate::audio::{MicDeviceInfo, list_microphones};
-use crate::downloader::{DownloadProgress, download_model_bundle};
+use crate::downloader::{DownloadProgress, download_model_bundle, download_vad_only};
 use crate::engine::{EngineCommand, EngineHandle, EngineSnapshot, EngineStatus, SessionMode};
+use crate::i18n::{UiLanguage, language_display_name_i18n, tr};
 use crate::icon::generate_rgba_icon;
 use crate::settings::{
     AppSettings, DEFAULT_REPO_URL, InjectionMethod, ModelCatalogItem, TypingMode,
-    delete_model_from_disk, discover_models, first_installed_model, language_display_name,
+    delete_model_from_disk, discover_models_for_settings, first_installed_model,
+    inspect_local_tzf_file, validate_local_vad_file,
 };
 use dioxus::desktop::tao::keyboard::ModifiersState;
 use dioxus::desktop::trayicon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
@@ -16,6 +18,7 @@ use dioxus::desktop::{
 use dioxus::events::KeyCode;
 use dioxus::prelude::*;
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,10 +27,242 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Studio,
-    Microphone,
     Recognition,
+    Microphone,
     WritingAndTray,
     About,
+}
+
+// ---------------------------------------------------------------------------
+// Cohesive 1.75px Line Icon Set (replaces all emojis)
+// ---------------------------------------------------------------------------
+#[component]
+fn IconMic(#[props(default = "w-4 h-4".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            rect { x: "9", y: "2", width: "6", height: "11", rx: "3" }
+            path { d: "M5 10a7 7 0 0 0 14 0" }
+            line { x1: "12", y1: "17", x2: "12", y2: "21" }
+            line { x1: "8", y1: "21", x2: "16", y2: "21" }
+        }
+    }
+}
+
+#[component]
+fn IconWaveform(#[props(default = "w-4 h-4".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            line { x1: "4", y1: "10", x2: "4", y2: "14" }
+            line { x1: "8", y1: "6", x2: "8", y2: "18" }
+            line { x1: "12", y1: "3", x2: "12", y2: "21" }
+            line { x1: "16", y1: "7", x2: "16", y2: "17" }
+            line { x1: "20", y1: "10", x2: "20", y2: "14" }
+        }
+    }
+}
+
+#[component]
+fn IconLayers(#[props(default = "w-4 h-4".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            polygon { points: "12 2 2 7 12 12 22 7 12 2" }
+            polyline { points: "2 12 12 17 22 12" }
+            polyline { points: "2 17 12 22 22 17" }
+        }
+    }
+}
+
+#[component]
+fn IconSliders(#[props(default = "w-4 h-4".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            line { x1: "4", y1: "21", x2: "4", y2: "14" }
+            line { x1: "4", y1: "10", x2: "4", y2: "3" }
+            line { x1: "12", y1: "21", x2: "12", y2: "12" }
+            line { x1: "12", y1: "8", x2: "12", y2: "3" }
+            line { x1: "20", y1: "21", x2: "20", y2: "16" }
+            line { x1: "20", y1: "12", x2: "20", y2: "3" }
+            line { x1: "1", y1: "14", x2: "7", y2: "14" }
+            line { x1: "9", y1: "8", x2: "15", y2: "8" }
+            line { x1: "17", y1: "16", x2: "23", y2: "16" }
+        }
+    }
+}
+
+#[component]
+fn IconKeyboard(#[props(default = "w-4 h-4".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            rect { x: "2", y: "5", width: "20", height: "14", rx: "2" }
+            line { x1: "6", y1: "9", x2: "6.01", y2: "9" }
+            line { x1: "10", y1: "9", x2: "10.01", y2: "9" }
+            line { x1: "14", y1: "9", x2: "14.01", y2: "9" }
+            line { x1: "18", y1: "9", x2: "18.01", y2: "9" }
+            line { x1: "8", y1: "15", x2: "16", y2: "15" }
+        }
+    }
+}
+
+#[component]
+fn IconInfo(#[props(default = "w-4 h-4".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            circle { cx: "12", cy: "12", r: "10" }
+            line { x1: "12", y1: "16", x2: "12", y2: "12" }
+            line { x1: "12", y1: "8", x2: "12.01", y2: "8" }
+        }
+    }
+}
+
+#[component]
+fn IconDownload(#[props(default = "w-3.5 h-3.5".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
+            polyline { points: "7 10 12 15 17 10" }
+            line { x1: "12", y1: "15", x2: "12", y2: "3" }
+        }
+    }
+}
+
+#[component]
+fn IconFolder(#[props(default = "w-3.5 h-3.5".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            path { d: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" }
+        }
+    }
+}
+
+#[component]
+fn IconFilePlus(#[props(default = "w-3.5 h-3.5".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            path { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }
+            polyline { points: "14 2 14 8 20 8" }
+            line { x1: "12", y1: "18", x2: "12", y2: "12" }
+            line { x1: "9", y1: "15", x2: "15", y2: "15" }
+        }
+    }
+}
+
+#[component]
+fn IconSun(#[props(default = "w-3.5 h-3.5".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            circle { cx: "12", cy: "12", r: "4" }
+            line { x1: "12", y1: "2", x2: "12", y2: "4" }
+            line { x1: "12", y1: "20", x2: "12", y2: "22" }
+            line { x1: "4.93", y1: "4.93", x2: "6.34", y2: "6.34" }
+            line { x1: "17.66", y1: "17.66", x2: "19.07", y2: "19.07" }
+            line { x1: "2", y1: "12", x2: "4", y2: "12" }
+            line { x1: "20", y1: "12", x2: "22", y2: "12" }
+            line { x1: "6.34", y1: "17.66", x2: "4.93", y2: "19.07" }
+            line { x1: "19.07", y1: "4.93", x2: "17.66", y2: "6.34" }
+        }
+    }
+}
+
+#[component]
+fn IconMoon(#[props(default = "w-3.5 h-3.5".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            path { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }
+        }
+    }
+}
+
+#[component]
+fn IconChevronDown(#[props(default = "w-3.5 h-3.5".to_string())] class: String) -> Element {
+    rsx! {
+        svg {
+            class: "{class}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            polyline { points: "6 9 12 15 18 9" }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,15 +284,15 @@ impl SelectOption {
     }
 }
 
-/// Pure-Rust Tailwind custom dropdown replacing native `<select>` so dark mode and light mode
-/// always render with crisp contrast on Linux WebKit2GTK / XFCE.
 #[component]
 fn CustomSelect(
     options: Vec<SelectOption>,
     value: String,
     dark: bool,
+    is_rtl: bool,
     #[props(default = false)] disabled: bool,
-    #[props(default = "Select an option…".to_string())] placeholder: String,
+    #[props(default = "Select…".to_string())] placeholder: String,
+    #[props(default = "No options available".to_string())] empty_label: String,
     on_change: EventHandler<String>,
 ) -> Element {
     let mut is_open = use_signal(|| false);
@@ -68,16 +303,22 @@ fn CustomSelect(
         .map(|o| o.label.clone())
         .unwrap_or_else(|| placeholder.clone());
 
+    let align_cls = if is_rtl { "text-right" } else { "text-left" };
+
     let btn_cls = if dark {
-        "w-full flex items-center justify-between gap-2 rounded-xl border border-slate-700 bg-slate-950 hover:border-indigo-500 disabled:opacity-50 px-3.5 py-2.5 text-sm text-slate-100 text-left cursor-pointer transition"
+        format!(
+            "w-full flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950 hover:border-zinc-700 disabled:opacity-50 px-3 py-2 text-sm text-zinc-100 {align_cls} cursor-pointer transition-colors duration-150"
+        )
     } else {
-        "w-full flex items-center justify-between gap-2 rounded-xl border border-slate-300 bg-white hover:border-indigo-500 disabled:opacity-50 px-3.5 py-2.5 text-sm text-slate-900 text-left cursor-pointer transition"
+        format!(
+            "w-full flex items-center justify-between gap-2 rounded-lg border border-zinc-300 bg-white hover:border-zinc-400 disabled:opacity-50 px-3 py-2 text-sm text-zinc-900 {align_cls} cursor-pointer transition-colors duration-150"
+        )
     };
 
     let menu_cls = if dark {
-        "absolute left-0 right-0 mt-1.5 z-50 max-h-64 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 py-1.5 shadow-2xl"
+        "absolute left-0 right-0 mt-1 z-50 max-h-60 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900 py-1 shadow-xl"
     } else {
-        "absolute left-0 right-0 mt-1.5 z-50 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white py-1.5 shadow-xl"
+        "absolute left-0 right-0 mt-1 z-50 max-h-60 overflow-y-auto rounded-lg border border-zinc-200 bg-white py-1 shadow-lg"
     };
 
     rsx! {
@@ -85,7 +326,7 @@ fn CustomSelect(
             button {
                 r#type: "button",
                 disabled: disabled,
-                class: btn_cls,
+                class: "{btn_cls}",
                 onclick: move |_| {
                     if !disabled {
                         is_open.set(!is_open());
@@ -94,16 +335,15 @@ fn CustomSelect(
                 span { class: "truncate", "{current_label}" }
                 span {
                     class: if dark {
-                        "shrink-0 text-xs text-slate-400"
+                        "shrink-0 text-zinc-400"
                     } else {
-                        "shrink-0 text-xs text-slate-500"
+                        "shrink-0 text-zinc-500"
                     },
-                    if is_open() { "▴" } else { "▾" }
+                    IconChevronDown {}
                 }
             }
 
             if is_open() {
-                // Click-outside transparent backdrop
                 div {
                     class: "fixed inset-0 z-40",
                     onclick: move |_| is_open.set(false),
@@ -112,11 +352,11 @@ fn CustomSelect(
                     if options.is_empty() {
                         div {
                             class: if dark {
-                                "px-3.5 py-2.5 text-xs text-slate-400"
+                                "px-3 py-2 text-xs text-zinc-400"
                             } else {
-                                "px-3.5 py-2.5 text-xs text-slate-500"
+                                "px-3 py-2 text-xs text-zinc-500"
                             },
-                            "No options available"
+                            "{empty_label}"
                         }
                     } else {
                         for opt in options {
@@ -126,20 +366,20 @@ fn CustomSelect(
                                 let opt_disabled = opt.disabled;
                                 let item_cls = if opt_disabled {
                                     if dark {
-                                        "w-full flex items-center justify-between gap-2 px-3.5 py-2 text-sm text-left text-slate-600 cursor-not-allowed"
+                                        format!("w-full flex items-center justify-between gap-2 px-3 py-2 text-sm {align_cls} text-zinc-600 cursor-not-allowed")
                                     } else {
-                                        "w-full flex items-center justify-between gap-2 px-3.5 py-2 text-sm text-left text-slate-400 cursor-not-allowed"
+                                        format!("w-full flex items-center justify-between gap-2 px-3 py-2 text-sm {align_cls} text-zinc-400 cursor-not-allowed")
                                     }
                                 } else if selected {
                                     if dark {
-                                        "w-full flex items-center justify-between gap-2 px-3.5 py-2 text-sm text-left font-semibold bg-indigo-600/25 text-indigo-300 cursor-pointer"
+                                        format!("w-full flex items-center justify-between gap-2 px-3 py-2 text-sm {align_cls} font-medium bg-teal-500/15 text-teal-300 cursor-pointer")
                                     } else {
-                                        "w-full flex items-center justify-between gap-2 px-3.5 py-2 text-sm text-left font-semibold bg-indigo-50 text-indigo-700 cursor-pointer"
+                                        format!("w-full flex items-center justify-between gap-2 px-3 py-2 text-sm {align_cls} font-medium bg-teal-50 text-teal-800 cursor-pointer")
                                     }
                                 } else if dark {
-                                    "w-full flex items-center justify-between gap-2 px-3.5 py-2 text-sm text-left text-slate-100 hover:bg-indigo-600 hover:text-white cursor-pointer transition"
+                                    format!("w-full flex items-center justify-between gap-2 px-3 py-2 text-sm {align_cls} text-zinc-200 hover:bg-zinc-800 cursor-pointer transition-colors duration-100")
                                 } else {
-                                    "w-full flex items-center justify-between gap-2 px-3.5 py-2 text-sm text-left text-slate-800 hover:bg-indigo-600 hover:text-white cursor-pointer transition"
+                                    format!("w-full flex items-center justify-between gap-2 px-3 py-2 text-sm {align_cls} text-zinc-800 hover:bg-zinc-100 cursor-pointer transition-colors duration-100")
                                 };
 
                                 rsx! {
@@ -147,7 +387,7 @@ fn CustomSelect(
                                         key: "{opt.value}",
                                         r#type: "button",
                                         disabled: opt_disabled,
-                                        class: item_cls,
+                                        class: "{item_cls}",
                                         onclick: move |_| {
                                             if !opt_disabled {
                                                 is_open.set(false);
@@ -157,10 +397,10 @@ fn CustomSelect(
                                         span { class: "truncate", "{opt.label}" }
                                         span { class: "shrink-0 flex items-center gap-1.5 text-xs",
                                             if let Some(b) = &opt.badge {
-                                                span { class: "rounded bg-slate-800/60 px-1.5 py-0.5 text-[10px] text-slate-300", "{b}" }
+                                                span { class: "rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300", "{b}" }
                                             }
                                             if selected {
-                                                span { "✓" }
+                                                span { class: "text-teal-500 font-semibold", "✓" }
                                             }
                                         }
                                     }
@@ -168,6 +408,60 @@ fn CustomSelect(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Segmented 24-bar Studio dBFS Signal Meter — primary visual focal point on the Studio screen.
+#[component]
+fn StudioSignalMeter(db: f32, pct: f32, active: bool, dark: bool) -> Element {
+    let total_bars = 24usize;
+    let lit_bars = if active {
+        ((pct * total_bars as f32).round() as usize).min(total_bars)
+    } else {
+        0
+    };
+
+    rsx! {
+        div { dir: "ltr", class: "space-y-1.5",
+            div { class: "grid grid-cols-24 gap-1 h-4 items-end",
+                for idx in 0..total_bars {
+                    {
+                        let is_lit = idx < lit_bars;
+                        let bar_cls = if !is_lit {
+                            if dark {
+                                "h-full rounded-[2px] bg-zinc-800/90"
+                            } else {
+                                "h-full rounded-[2px] bg-zinc-200"
+                            }
+                        } else if idx >= 20 {
+                            "h-full rounded-[2px] bg-red-500"
+                        } else if idx >= 15 {
+                            "h-full rounded-[2px] bg-amber-400"
+                        } else {
+                            "h-full rounded-[2px] bg-teal-500"
+                        };
+                        rsx! {
+                            div { key: "{idx}", class: bar_cls }
+                        }
+                    }
+                }
+            }
+            div {
+                class: if dark {
+                    "flex justify-between font-mono text-[10px] tabular-nums text-zinc-500"
+                } else {
+                    "flex justify-between font-mono text-[10px] tabular-nums text-zinc-400"
+                },
+                span { "-60" }
+                span { "-36" }
+                span { "-18" }
+                span { "-6" }
+                span {
+                    class: if active && db > -6.0 { "text-red-400 font-semibold" } else { "" },
+                    "0 dB"
                 }
             }
         }
@@ -198,22 +492,23 @@ fn build_tray_menu(
     is_writing: bool,
     status_label: &str,
 ) -> (Menu, TrayMenuBindings) {
+    let s = tr(cur_settings.ui_lang);
     let menu = Menu::new();
     let status_item = MenuItem::new(status_label, false, None);
     let toggle_label = if is_writing {
-        "■ Stop Writing (Dictating...)"
+        s.tray_stop_writing
     } else {
-        "● Start Writing in Any Program"
+        s.tray_start_writing
     };
     let toggle_item = MenuItem::new(toggle_label, true, None);
-    let show_item = MenuItem::new("Open Settings & Studio", true, None);
+    let show_item = MenuItem::new(s.tray_open_studio, true, None);
 
-    let mic_submenu = Submenu::new("Select Microphone", true);
+    let mic_submenu = Submenu::new(s.tray_select_mic, true);
     let mut mic_item_ids = Vec::new();
     let sys_default_label = if cur_settings.selected_mic.is_none() {
-        "✓ System Default Microphone"
+        format!("✓ {}", s.tray_sys_default_mic)
     } else {
-        "System Default Microphone"
+        s.tray_sys_default_mic.to_string()
     };
     let sys_item = MenuItem::new(sys_default_label, true, None);
     mic_item_ids.push((sys_item.id().clone(), None));
@@ -229,12 +524,12 @@ fn build_tray_menu(
         let _ = mic_submenu.append(&item);
     }
 
-    let model_submenu = Submenu::new("Speech Model", true);
+    let model_submenu = Submenu::new(s.tray_speech_model, true);
     let mut model_item_ids = Vec::new();
     let downloaded: Vec<&ModelCatalogItem> =
         models.iter().filter(|m| m.available_on_disk).collect();
     if downloaded.is_empty() {
-        let none_item = MenuItem::new("No models downloaded yet (Open Studio)", false, None);
+        let none_item = MenuItem::new(s.tray_no_models, false, None);
         let _ = model_submenu.append(&none_item);
     } else {
         for mdl in downloaded {
@@ -249,7 +544,7 @@ fn build_tray_menu(
         }
     }
 
-    let quit_item = MenuItem::new("Quit TinyASR", true, None);
+    let quit_item = MenuItem::new(s.tray_quit, true, None);
 
     let id_toggle = toggle_item.id().clone();
     let id_show = show_item.id().clone();
@@ -284,21 +579,22 @@ fn init_system_tray(
     mics: &[MicDeviceInfo],
     models: &[ModelCatalogItem],
 ) -> Option<TrayHandles> {
+    let s = tr(initial_settings.ui_lang);
     let idle_rgba = generate_rgba_icon(32, false);
     let active_rgba = generate_rgba_icon(32, true);
     let idle_icon = TrayIconImage::from_rgba(idle_rgba, 32, 32).ok()?;
     let active_icon = TrayIconImage::from_rgba(active_rgba, 32, 32).ok()?;
 
     let status_label = if initial_settings.has_selected_model_on_disk() {
-        "TinyASR — Ready (Idle)"
+        s.tray_status_ready
     } else {
-        "TinyASR — Download a Model First"
+        s.tray_status_no_model
     };
     let (menu, bindings) = build_tray_menu(initial_settings, mics, models, false, status_label);
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("TinyASR — Voice to Text")
+        .with_tooltip(s.tray_tooltip)
         .with_icon(idle_icon.clone())
         .build()
         .ok()?;
@@ -311,7 +607,6 @@ fn init_system_tray(
     })
 }
 
-/// Restores, unminimizes, and focuses the main GTK/X11 window reliably across async Tao ticks.
 fn restore_main_window() {
     let w = window();
     w.set_visible(true);
@@ -367,19 +662,18 @@ pub fn App() -> Element {
     let mut active_tab = use_signal(|| NavTab::Studio);
     let mut settings = use_signal(|| ctx.initial_settings.clone());
     let mut mics = use_signal(Vec::<MicDeviceInfo>::new);
-    let mut models = use_signal(|| discover_models(&ctx.initial_settings.resolve_models_dir()));
+    let mut models = use_signal(|| discover_models_for_settings(&ctx.initial_settings));
     let mut snap = use_signal(|| ctx.engine.read_snapshot());
     let mut meter_db = use_signal(|| -80.0f32);
     let mut meter_pct = use_signal(|| 0.0f32);
     let mut scratchpad = use_signal(String::new);
+    let mut manual_local_path = use_signal(String::new);
     let mut toast_msg = use_signal(|| Option::<String>::None);
     let mut error_banner = use_signal(|| Option::<String>::None);
 
-    // Active download state
     let mut dl_progress = use_signal(|| Option::<DownloadProgress>::None);
     let mut dl_cancel = use_signal(|| Option::<Arc<AtomicBool>>::None);
 
-    // Initialize system tray once on the GTK/Tao main thread
     let tray_state = use_hook(|| {
         Rc::new(RefCell::new(init_system_tray(
             &settings.read(),
@@ -388,7 +682,6 @@ pub fn App() -> Element {
         )))
     });
 
-    // Helper to rebuild the tray menu when microphones, downloaded models, or active selections change
     let rebuild_tray = {
         let tray_cell = Rc::clone(&tray_state);
         move |cur_settings: &AppSettings,
@@ -398,22 +691,23 @@ pub fn App() -> Element {
             if let Ok(mut borrow) = tray_cell.try_borrow_mut()
                 && let Some(handles) = borrow.as_mut()
             {
+                let ts = tr(cur_settings.ui_lang);
                 let status_label = if is_writing {
-                    "TinyASR — Writing Active"
+                    ts.tray_status_writing
                 } else if cur_settings.has_selected_model_on_disk() {
-                    "TinyASR — Ready (Idle)"
+                    ts.tray_status_ready
                 } else {
-                    "TinyASR — Download a Model First"
+                    ts.tray_status_no_model
                 };
                 let (new_menu, new_bindings) =
                     build_tray_menu(cur_settings, cur_mics, cur_models, is_writing, status_label);
                 handles.tray.set_menu(Some(Box::new(new_menu)));
+                let _ = handles.tray.set_tooltip(Some(ts.tray_tooltip));
                 handles.bindings = new_bindings;
             }
         }
     };
 
-    // Discover microphones asynchronously off the GTK render thread
     {
         let rebuild = rebuild_tray.clone();
         use_future(move || {
@@ -430,8 +724,6 @@ pub fn App() -> Element {
         });
     }
 
-    // Shared menu click dispatcher wired to BOTH `use_muda_event_handler` and `use_tray_menu_event_handler`
-    // (In Dioxus Desktop 0.7, `muda::MenuEvent`'s OnceCell dispatches tray menu clicks as `MudaMenuEvent`.)
     let dispatch_tray_menu = {
         let tray_cell = Rc::clone(&tray_state);
         let eng_menu = engine.clone();
@@ -479,13 +771,12 @@ pub fn App() -> Element {
             match action {
                 Action::None => {}
                 Action::ToggleWrite => {
-                    if settings.read().has_selected_model_on_disk() {
+                    let s_now = settings.read().clone();
+                    if s_now.has_selected_model_on_disk() {
                         eng_menu.send(EngineCommand::ToggleWriteExternal);
                     } else {
                         active_tab.set(NavTab::Recognition);
-                        toast_msg.set(Some(
-                            "Please download a speech model first to start dictating.".into(),
-                        ));
+                        toast_msg.set(Some(tr(s_now.ui_lang).toast_need_model.to_string()));
                         restore_main_window();
                     }
                 }
@@ -507,7 +798,7 @@ pub fn App() -> Element {
                     let mut next = settings.read().clone();
                     next.selected_mic = mic_choice;
                     let _ = next.save();
-                    eng_menu.send(EngineCommand::UpdateSettings(next.clone()));
+                    eng_menu.send(EngineCommand::UpdateSettings(Box::new(next.clone())));
                     let cur_mics = mics.read().clone();
                     let cur_models = models.read().clone();
                     let writing = snap.read().status.is_writing_external();
@@ -519,7 +810,7 @@ pub fn App() -> Element {
                     next.model_file = model_file;
                     next.language = "auto".to_string();
                     let _ = next.save();
-                    eng_menu.send(EngineCommand::UpdateSettings(next.clone()));
+                    eng_menu.send(EngineCommand::UpdateSettings(Box::new(next.clone())));
                     let cur_mics = mics.read().clone();
                     let cur_models = models.read().clone();
                     let writing = snap.read().status.is_writing_external();
@@ -547,7 +838,6 @@ pub fn App() -> Element {
         });
     }
 
-    // Direct left-click on tray icon restores the window
     use_tray_icon_event_handler(move |event| {
         if let TrayIconEvent::Click {
             button: dioxus::desktop::trayicon::MouseButton::Left,
@@ -559,7 +849,6 @@ pub fn App() -> Element {
         }
     });
 
-    // Background UI refresh loop (~18 FPS) syncing engine snapshot, audio meter, and tray icon
     {
         let eng_poll = engine.clone();
         let tray_poll = Rc::clone(&tray_state);
@@ -580,27 +869,25 @@ pub fn App() -> Element {
                     meter_db.set(db);
                     meter_pct.set(pct);
 
+                    let ui_lang = settings.read().ui_lang;
+                    let ts = tr(ui_lang);
                     let is_writing = latest.status.is_writing_external();
                     let status_text = match &latest.status {
-                        EngineStatus::NoModelInstalled => {
-                            "TinyASR — Download a Model First".to_string()
-                        }
-                        EngineStatus::Idle => "TinyASR — Ready (Idle)".to_string(),
-                        EngineStatus::LoadingModel(m) => format!("TinyASR — Loading {m}…"),
+                        EngineStatus::NoModelInstalled => ts.tray_status_no_model.to_string(),
+                        EngineStatus::Idle => ts.tray_status_ready.to_string(),
+                        EngineStatus::LoadingModel(m) => format!("TinyASR — {m}…"),
                         EngineStatus::Listening(SessionMode::WriteExternal) => {
-                            format!(
-                                "TinyASR — Writing Active ({})",
-                                if latest.active_lang.is_empty() {
-                                    "auto"
-                                } else {
-                                    &latest.active_lang
-                                }
-                            )
+                            let l = if latest.active_lang.is_empty() {
+                                "auto"
+                            } else {
+                                &latest.active_lang
+                            };
+                            format!("{} ({l})", ts.tray_status_writing)
                         }
                         EngineStatus::Listening(SessionMode::TestPreviewOnly) => {
-                            "TinyASR — Mic Test Preview".to_string()
+                            ts.tray_status_preview.to_string()
                         }
-                        EngineStatus::Error(_) => "TinyASR — Check Settings".to_string(),
+                        EngineStatus::Error(_) => ts.tray_status_error.to_string(),
                     };
 
                     if let Ok(borrow) = tray.try_borrow()
@@ -615,9 +902,9 @@ pub fn App() -> Element {
                             };
                             let _ = h.tray.set_icon(Some(icon));
                             h.bindings.toggle_item.set_text(if is_writing {
-                                "■ Stop Writing (Dictating...)"
+                                ts.tray_stop_writing
                             } else {
-                                "● Start Writing in Any Program"
+                                ts.tray_start_writing
                             });
                         }
                         if prev_status_str != status_text {
@@ -636,8 +923,12 @@ pub fn App() -> Element {
     let cur_settings = settings.read().clone();
     let cur_snap: EngineSnapshot = snap.read().clone();
     let cur_models = models.read().clone();
+    let ui_lang = cur_settings.ui_lang;
+    let is_rtl = ui_lang.is_rtl();
+    let s = tr(ui_lang);
     let dark = cur_settings.dark_mode;
     let has_model_ready = cur_settings.has_selected_model_on_disk();
+    let has_vad_ready = cur_settings.has_vad_available();
     let downloaded_count = cur_models.iter().filter(|m| m.available_on_disk).count();
 
     let apply_settings = {
@@ -650,17 +941,192 @@ pub fn App() -> Element {
                 WindowCloseBehaviour::WindowCloses
             });
             let _ = next.save();
-            let refreshed_models = discover_models(&next.resolve_models_dir());
+            let refreshed_models = discover_models_for_settings(&next);
             let cur_mics = mics.read().clone();
             let writing = snap.read().status.is_writing_external();
             rebuild(&next, &cur_mics, &refreshed_models, writing);
             models.set(refreshed_models);
-            eng.send(EngineCommand::UpdateSettings(next.clone()));
+            eng.send(EngineCommand::UpdateSettings(Box::new(next.clone())));
             settings.set(next);
         }
     };
 
-    // Action closure to start downloading a model from GitHub (`https://github.com/dkaraush/tinyasr`)
+    // Helper closure to register and activate a local `.tzf` or `.tzf.gz` file path
+    let register_local_model_path = {
+        let apply = apply_settings.clone();
+        move |chosen_path: PathBuf| {
+            error_banner.set(None);
+            match inspect_local_tzf_file(&chosen_path) {
+                Ok(meta) => {
+                    let path_str = meta.canonical_path.to_string_lossy().to_string();
+                    let mut next = settings.read().clone();
+                    if !next.custom_model_paths.iter().any(|p| p == &path_str) {
+                        next.custom_model_paths.insert(0, path_str.clone());
+                    }
+                    next.model_file = path_str;
+                    next.language = "auto".to_string();
+                    let lang = next.ui_lang;
+                    let vad_ok = next.has_vad_available();
+                    let mut apply_fn = apply.clone();
+                    apply_fn(next);
+                    let msg = match (vad_ok, lang) {
+                        (true, UiLanguage::En) => {
+                            format!("Activated local model '{}'.", meta.file_name)
+                        }
+                        (true, UiLanguage::Fa) => {
+                            format!("مدل محلی «{}» فعال شد.", meta.file_name)
+                        }
+                        (false, UiLanguage::En) => format!(
+                            "Added '{}'. Please download or select Silero VAD to enable recognition.",
+                            meta.file_name
+                        ),
+                        (false, UiLanguage::Fa) => format!(
+                            "مدل «{}» افزوده شد. برای شروع، فایل Silero VAD را انتخاب یا دانلود کنید.",
+                            meta.file_name
+                        ),
+                    };
+                    toast_msg.set(Some(msg));
+                }
+                Err(err) => {
+                    error_banner.set(Some(err.to_string()));
+                }
+            }
+        }
+    };
+
+    // Native file picker for `.tzf` / `.tzf.gz`
+    let pick_local_model_dialog = {
+        let reg = register_local_model_path.clone();
+        move |_| {
+            let mut reg_done = reg.clone();
+            spawn(async move {
+                let picked = rfd::AsyncFileDialog::new()
+                    .set_title("Select TinyASR Model (.tzf or .tzf.gz)")
+                    .add_filter("TinyASR Models (.tzf, .tzf.gz)", &["tzf", "gz"])
+                    .pick_file()
+                    .await;
+                if let Some(handle) = picked {
+                    reg_done(handle.path().to_path_buf());
+                }
+            });
+        }
+    };
+
+    // Native file picker for local `silero_vad.onnx` / `.onnx.gz`
+    let pick_local_vad_dialog = {
+        let apply = apply_settings.clone();
+        move |_| {
+            let mut apply_done = apply.clone();
+            spawn(async move {
+                let picked = rfd::AsyncFileDialog::new()
+                    .set_title("Select Silero VAD (silero_vad.onnx or .onnx.gz)")
+                    .add_filter("Silero VAD (.onnx, .gz)", &["onnx", "gz"])
+                    .pick_file()
+                    .await;
+                if let Some(handle) = picked {
+                    match validate_local_vad_file(handle.path()) {
+                        Ok(valid_path) => {
+                            let mut next = settings.read().clone();
+                            next.custom_vad_path = valid_path.to_string_lossy().to_string();
+                            if next.model_file.is_empty()
+                                && let Some(first) = first_installed_model(&next)
+                            {
+                                next.model_file = first;
+                            }
+                            let lang = next.ui_lang;
+                            apply_done(next);
+                            toast_msg.set(Some(tr(lang).toast_vad_ready.to_string()));
+                        }
+                        Err(e) => {
+                            error_banner.set(Some(e.to_string()));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    // Native folder picker for custom models directory
+    let pick_models_folder_dialog = {
+        let apply = apply_settings.clone();
+        move |_| {
+            let mut apply_done = apply.clone();
+            spawn(async move {
+                if let Some(folder) = rfd::AsyncFileDialog::new()
+                    .set_title("Select Models Directory")
+                    .pick_folder()
+                    .await
+                {
+                    let mut next = settings.read().clone();
+                    next.custom_models_dir = folder.path().to_string_lossy().to_string();
+                    if !next.has_selected_model_on_disk()
+                        && let Some(first) = first_installed_model(&next)
+                    {
+                        next.model_file = first;
+                    }
+                    apply_done(next);
+                }
+            });
+        }
+    };
+
+    // Download only Silero VAD (1.9 MiB)
+    let start_vad_download = {
+        let apply = apply_settings.clone();
+        move |_| {
+            if dl_progress.read().is_some() {
+                return;
+            }
+            error_banner.set(None);
+            let s_cur = settings.read().clone();
+            let repo_url = s_cur.repo_url.clone();
+            let models_dir = s_cur.resolve_models_dir();
+            let lang = s_cur.ui_lang;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            dl_cancel.set(Some(Arc::clone(&cancel_flag)));
+            dl_progress.set(Some(DownloadProgress {
+                model_file: "silero_vad.onnx.gz".to_string(),
+                stage_label: format!("{repo_url}…"),
+                downloaded_bytes: 0,
+                total_bytes: Some(1_950_000),
+                speed_mb_s: 0.0,
+            }));
+
+            let mut apply_done = apply.clone();
+            spawn(async move {
+                let res = download_vad_only(&repo_url, &models_dir, lang, cancel_flag, |prog| {
+                    dl_progress.set(Some(prog));
+                })
+                .await;
+
+                dl_progress.set(None);
+                dl_cancel.set(None);
+
+                match res {
+                    Ok(()) => {
+                        let mut next = settings.read().clone();
+                        if next.model_file.is_empty()
+                            && let Some(first) = first_installed_model(&next)
+                        {
+                            next.model_file = first;
+                        }
+                        let l = next.ui_lang;
+                        apply_done(next);
+                        toast_msg.set(Some(tr(l).toast_vad_ready.to_string()));
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if !msg.contains("cancelled") {
+                            error_banner.set(Some(msg));
+                        } else {
+                            toast_msg.set(Some(tr(lang).toast_dl_cancelled.to_string()));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
     let start_model_download = {
         let apply = apply_settings.clone();
         move |model_file: String, size_mb: f32| {
@@ -668,14 +1134,15 @@ pub fn App() -> Element {
                 return;
             }
             error_banner.set(None);
-            let s = settings.read().clone();
-            let repo_url = s.repo_url.clone();
-            let models_dir = s.resolve_models_dir();
+            let s_cur = settings.read().clone();
+            let repo_url = s_cur.repo_url.clone();
+            let models_dir = s_cur.resolve_models_dir();
+            let lang = s_cur.ui_lang;
             let cancel_flag = Arc::new(AtomicBool::new(false));
             dl_cancel.set(Some(Arc::clone(&cancel_flag)));
             dl_progress.set(Some(DownloadProgress {
                 model_file: model_file.clone(),
-                stage_label: format!("Connecting to {repo_url}…"),
+                stage_label: format!("{repo_url}…"),
                 downloaded_bytes: 0,
                 total_bytes: Some((size_mb * 1024.0 * 1024.0) as u64),
                 speed_mb_s: 0.0,
@@ -688,6 +1155,7 @@ pub fn App() -> Element {
                     &models_dir,
                     &model_file,
                     size_mb,
+                    lang,
                     cancel_flag,
                     |prog| {
                         dl_progress.set(Some(prog));
@@ -703,17 +1171,20 @@ pub fn App() -> Element {
                         let mut next = settings.read().clone();
                         next.model_file = model_file.clone();
                         next.language = "auto".to_string();
+                        let l = next.ui_lang;
                         apply_done(next);
-                        toast_msg.set(Some(format!(
-                            "Downloaded and activated '{model_file}' successfully!"
-                        )));
+                        let msg = match l {
+                            UiLanguage::En => format!("Model '{model_file}' is ready."),
+                            UiLanguage::Fa => format!("مدل «{model_file}» دانلود و فعال شد."),
+                        };
+                        toast_msg.set(Some(msg));
                     }
                     Err(e) => {
                         let msg = e.to_string();
                         if !msg.contains("cancelled") {
                             error_banner.set(Some(msg));
                         } else {
-                            toast_msg.set(Some("Model download cancelled.".into()));
+                            toast_msg.set(Some(tr(lang).toast_dl_cancelled.to_string()));
                         }
                     }
                 }
@@ -721,40 +1192,54 @@ pub fn App() -> Element {
         }
     };
 
+    // Unslopped neutral zinc surface system + single deliberate teal accent
     let shell_bg = if dark {
-        "h-screen w-screen overflow-hidden flex bg-slate-950 text-slate-100 select-none font-sans"
+        "h-screen w-screen overflow-hidden flex bg-zinc-950 text-zinc-100 select-none"
     } else {
-        "h-screen w-screen overflow-hidden flex bg-slate-50 text-slate-900 select-none font-sans"
+        "h-screen w-screen overflow-hidden flex bg-zinc-50 text-zinc-900 select-none"
     };
 
+    let sidebar_border = if is_rtl { "border-l" } else { "border-r" };
     let sidebar_cls = if dark {
-        "w-64 shrink-0 border-r border-slate-800 bg-slate-900/80 flex flex-col justify-between p-4"
+        format!(
+            "w-60 shrink-0 {sidebar_border} border-zinc-800/90 bg-zinc-900/60 flex flex-col justify-between p-3.5"
+        )
     } else {
-        "w-64 shrink-0 border-r border-slate-200 bg-white flex flex-col justify-between p-4"
+        format!(
+            "w-60 shrink-0 {sidebar_border} border-zinc-200 bg-white flex flex-col justify-between p-3.5"
+        )
     };
 
-    let card_cls = if dark {
-        "rounded-2xl border border-slate-800 bg-slate-900/70 p-5 shadow-lg"
+    let panel_cls = if dark {
+        "rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-5"
     } else {
-        "rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+        "rounded-xl border border-zinc-200 bg-white p-5"
     };
 
     let input_cls = if dark {
-        "w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+        "w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-teal-500 focus:outline-none"
     } else {
-        "w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-600 focus:outline-none"
+        "w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-teal-600 focus:outline-none"
+    };
+
+    let btn_secondary = if dark {
+        "inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-45 px-3 py-2 text-xs font-medium text-zinc-200 cursor-pointer transition-colors duration-150"
+    } else {
+        "inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-300 bg-white hover:bg-zinc-100 disabled:opacity-45 px-3 py-2 text-xs font-medium text-zinc-800 cursor-pointer transition-colors duration-150"
+    };
+
+    let divider_cls = if dark {
+        "border-zinc-800/80"
+    } else {
+        "border-zinc-200"
     };
 
     let muted_txt = if dark {
-        "text-slate-400"
+        "text-zinc-400"
     } else {
-        "text-slate-500"
+        "text-zinc-600"
     };
-    let subtle_txt = if dark {
-        "text-slate-500"
-    } else {
-        "text-slate-400"
-    };
+    let subtle_txt = "text-zinc-500";
 
     let is_writing = cur_snap.status.is_writing_external();
     let is_testing = cur_snap.status == EngineStatus::Listening(SessionMode::TestPreviewOnly);
@@ -773,8 +1258,7 @@ pub fn App() -> Element {
             .unwrap_or_default()
     };
 
-    // Build options for CustomSelect dropdowns
-    let mut mic_options = vec![SelectOption::new("", "System Default Input Microphone")];
+    let mut mic_options = vec![SelectOption::new("", s.input_sys_default)];
     for m in mics.read().iter() {
         mic_options.push(SelectOption::new(&m.id, &m.label));
     }
@@ -782,37 +1266,34 @@ pub fn App() -> Element {
     let mut lang_options = vec![SelectOption::new(
         "auto",
         if model_langs.is_empty() {
-            "Auto-Detect Among Model Languages".to_string()
+            s.auto_detect_all.to_string()
         } else {
-            format!(
-                "Auto-Detect Among Model Languages ({})",
-                model_langs.join(", ")
-            )
+            format!("{} ({})", s.auto_detect_all, model_langs.join(", "))
         },
     )];
     for code in &model_langs {
         lang_options.push(SelectOption::new(
             code,
-            format!("{} [{code}]", language_display_name(code)),
+            format!("{} [{code}]", language_display_name_i18n(code, ui_lang)),
         ));
     }
 
     let beam_options = vec![
-        SelectOption::new("1", "1 — Greedy Search (Fastest)"),
-        SelectOption::new("2", "2 — Fast Beam Search"),
-        SelectOption::new("4", "4 — Default High Accuracy"),
-        SelectOption::new("6", "6 — Extra Accuracy"),
+        SelectOption::new("1", s.beam_1),
+        SelectOption::new("2", s.beam_2),
+        SelectOption::new("4", s.beam_4),
+        SelectOption::new("6", s.beam_6),
     ];
 
     let typing_mode_options = vec![
-        SelectOption::new("commit", TypingMode::CommittedPhrases.label()),
-        SelectOption::new("live", TypingMode::LiveStreaming.label()),
+        SelectOption::new("commit", TypingMode::CommittedPhrases.label(ui_lang)),
+        SelectOption::new("live", TypingMode::LiveStreaming.label(ui_lang)),
     ];
 
     let injection_options = vec![
-        SelectOption::new("keysym", InjectionMethod::UnicodeKeysym.label()),
-        SelectOption::new("paste", InjectionMethod::ClipboardPaste.label()),
-        SelectOption::new("clipboard", InjectionMethod::ClipboardOnly.label()),
+        SelectOption::new("keysym", InjectionMethod::UnicodeKeysym.label(ui_lang)),
+        SelectOption::new("paste", InjectionMethod::ClipboardPaste.label(ui_lang)),
+        SelectOption::new("clipboard", InjectionMethod::ClipboardOnly.label(ui_lang)),
     ];
 
     let hotkey_options = vec![
@@ -829,55 +1310,105 @@ pub fn App() -> Element {
                 hotkey: cur_settings.global_hotkey.clone(),
             }
         }
-        div { class: shell_bg,
-            // Left Navigation Sidebar
-            aside { class: sidebar_cls,
-                div { class: "space-y-6",
-                    div { class: "flex items-center gap-3 px-2 pt-1",
-                        div {
-                            class: if is_writing {
-                                "h-10 w-10 rounded-xl bg-rose-600 flex items-center justify-center text-white font-bold shadow-lg shadow-rose-600/30 animate-pulse"
-                            } else {
-                                "h-10 w-10 rounded-xl bg-indigo-600 flex items-center justify-center text-white font-bold shadow-lg shadow-indigo-600/30"
-                            },
-                            "🎙"
+        div {
+            dir: "{ui_lang.dir()}",
+            class: "{shell_bg}",
+
+            // Navigation Sidebar (quiet chrome, crisp line icons)
+            aside { class: "{sidebar_cls}",
+                div { class: "space-y-5",
+                    div { class: "flex items-center justify-between gap-2 px-1.5 pt-1",
+                        div { class: "flex items-center gap-2.5 min-w-0",
+                            div {
+                                class: if is_writing {
+                                    "h-8 w-8 shrink-0 rounded-lg bg-red-600 flex items-center justify-center text-white"
+                                } else if dark {
+                                    "h-8 w-8 shrink-0 rounded-lg border border-zinc-700 bg-zinc-800 flex items-center justify-center text-teal-400"
+                                } else {
+                                    "h-8 w-8 shrink-0 rounded-lg border border-zinc-200 bg-zinc-100 flex items-center justify-center text-teal-700"
+                                },
+                                IconMic { class: "w-4 h-4".to_string() }
+                            }
+                            div { class: "min-w-0",
+                                div { class: "text-sm font-semibold tracking-tight truncate", "{s.app_name}" }
+                                div { class: "text-[11px] {subtle_txt} truncate", "{s.app_subtitle}" }
+                            }
                         }
-                        div {
-                            div { class: "text-base font-bold tracking-tight", "TinyASR Studio" }
-                            div { class: "text-xs {muted_txt}", "On-Device Voice Typing" }
+
+                        // Instant EN / فا Bilingual Toggle Pill
+                        button {
+                            r#type: "button",
+                            title: "{s.lang_toggle_title}",
+                            class: if dark {
+                                "shrink-0 rounded-md border border-zinc-800 bg-zinc-950 hover:border-zinc-700 px-2 py-1 text-[11px] font-medium text-zinc-300 cursor-pointer transition-colors"
+                            } else {
+                                "shrink-0 rounded-md border border-zinc-200 bg-zinc-50 hover:border-zinc-300 px-2 py-1 text-[11px] font-medium text-zinc-700 cursor-pointer transition-colors"
+                            },
+                            onclick: {
+                                let mut apply = apply_settings.clone();
+                                move |_| {
+                                    let mut next = settings.read().clone();
+                                    next.ui_lang = next.ui_lang.toggle();
+                                    apply(next);
+                                }
+                            },
+                            match ui_lang {
+                                UiLanguage::En => "فارسی",
+                                UiLanguage::Fa => "EN",
+                            }
                         }
                     }
 
-                    nav { class: "space-y-1.5",
-                        for (tab, icon, label, badge) in [
-                            (NavTab::Studio, "⚡", "Dictation Studio", if is_writing { Some("LIVE") } else { None }),
-                            (NavTab::Recognition, "⬇", "Models & Languages", if downloaded_count == 0 { Some("SETUP") } else { None }),
-                            (NavTab::Microphone, "🎤", "Microphone & Audio", None),
-                            (NavTab::WritingAndTray, "⌨️", "Writing & System Tray", None),
-                            (NavTab::About, "ℹ️", "About", None),
+                    nav { class: "space-y-1",
+                        for (tab, label, badge) in [
+                            (NavTab::Studio, s.nav_studio, if is_writing { Some((s.badge_live, true)) } else { None }),
+                            (NavTab::Recognition, s.nav_models, if downloaded_count == 0 { Some((s.badge_setup, false)) } else { None }),
+                            (NavTab::Microphone, s.nav_microphone, None),
+                            (NavTab::WritingAndTray, s.nav_writing, None),
+                            (NavTab::About, s.nav_about, None),
                         ] {
                             button {
                                 key: "{label}",
+                                r#type: "button",
                                 class: if active_tab() == tab {
-                                    "w-full flex items-center justify-between rounded-xl px-3.5 py-2.5 text-sm font-semibold bg-indigo-600 text-white shadow-md shadow-indigo-600/20 cursor-pointer transition"
+                                    if dark {
+                                        "w-full flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium bg-zinc-800/90 text-zinc-100 cursor-pointer transition-colors duration-100"
+                                    } else {
+                                        "w-full flex items-center justify-between rounded-lg px-3 py-2 text-sm font-medium bg-zinc-100 text-zinc-900 cursor-pointer transition-colors duration-100"
+                                    }
                                 } else if dark {
-                                    "w-full flex items-center justify-between rounded-xl px-3.5 py-2.5 text-sm font-medium text-slate-300 hover:bg-slate-800/80 cursor-pointer transition"
+                                    "w-full flex items-center justify-between rounded-lg px-3 py-2 text-sm text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/45 cursor-pointer transition-colors duration-100"
                                 } else {
-                                    "w-full flex items-center justify-between rounded-xl px-3.5 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer transition"
+                                    "w-full flex items-center justify-between rounded-lg px-3 py-2 text-sm text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100/70 cursor-pointer transition-colors duration-100"
                                 },
                                 onclick: move |_| active_tab.set(tab),
                                 span { class: "flex items-center gap-2.5",
-                                    span { "{icon}" }
+                                    span {
+                                        class: if active_tab() == tab {
+                                            "text-teal-500"
+                                        } else {
+                                            subtle_txt
+                                        },
+                                        match tab {
+                                            NavTab::Studio => rsx! { IconWaveform {} },
+                                            NavTab::Recognition => rsx! { IconLayers {} },
+                                            NavTab::Microphone => rsx! { IconSliders {} },
+                                            NavTab::WritingAndTray => rsx! { IconKeyboard {} },
+                                            NavTab::About => rsx! { IconInfo {} },
+                                        }
+                                    }
                                     span { "{label}" }
                                 }
-                                if let Some(b) = badge {
+                                if let Some((b_txt, live)) = badge {
                                     span {
-                                        class: if b == "LIVE" {
-                                            "rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-bold text-white"
+                                        class: if live {
+                                            "rounded px-1.5 py-0.5 text-[10px] font-medium bg-red-600 text-white"
+                                        } else if dark {
+                                            "rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/20 text-amber-300"
                                         } else {
-                                            "rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-slate-950"
+                                            "rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800"
                                         },
-                                        "{b}"
+                                        "{b_txt}"
                                     }
                                 }
                             }
@@ -885,68 +1416,67 @@ pub fn App() -> Element {
                     }
                 }
 
-                // Bottom Status + Minimize to Tray + Theme Toggle + Quit
-                div { class: "space-y-3 pt-4 border-t border-slate-800/50",
+                // Compact Status & Window Controls Footer
+                div { class: "space-y-2.5 pt-3 border-t {divider_cls}",
                     div {
                         class: if dark {
-                            "rounded-xl bg-slate-950/80 border border-slate-800 p-3 space-y-1.5"
+                            "rounded-lg bg-zinc-950/70 border border-zinc-800/80 p-2.5 space-y-1"
                         } else {
-                            "rounded-xl bg-slate-100 border border-slate-200 p-3 space-y-1.5"
+                            "rounded-lg bg-zinc-50 border border-zinc-200 p-2.5 space-y-1"
                         },
                         div { class: "flex items-center justify-between text-xs",
-                            span { class: muted_txt, "Engine Status" }
-                            span {
-                                class: match &cur_snap.status {
-                                    EngineStatus::NoModelInstalled => "font-semibold text-amber-400",
-                                    EngineStatus::Idle => "font-semibold text-emerald-500",
-                                    EngineStatus::LoadingModel(_) => "font-semibold text-amber-400",
-                                    EngineStatus::Listening(SessionMode::WriteExternal) => "font-semibold text-rose-400",
-                                    EngineStatus::Listening(SessionMode::TestPreviewOnly) => "font-semibold text-sky-400",
-                                    EngineStatus::Error(_) => "font-semibold text-rose-500",
-                                },
-                                match &cur_snap.status {
-                                    EngineStatus::NoModelInstalled => "No Model",
-                                    EngineStatus::Idle => "Ready",
-                                    EngineStatus::LoadingModel(_) => "Loading…",
-                                    EngineStatus::Listening(SessionMode::WriteExternal) => "Writing Live",
-                                    EngineStatus::Listening(SessionMode::TestPreviewOnly) => "Mic Preview",
-                                    EngineStatus::Error(_) => "Error",
+                            span { class: muted_txt, "{s.status_label}" }
+                            span { class: "flex items-center gap-1.5 font-medium",
+                                span {
+                                    class: match &cur_snap.status {
+                                        EngineStatus::NoModelInstalled => "h-1.5 w-1.5 rounded-full bg-amber-400",
+                                        EngineStatus::Idle => "h-1.5 w-1.5 rounded-full bg-teal-500",
+                                        EngineStatus::LoadingModel(_) => "h-1.5 w-1.5 rounded-full bg-amber-400",
+                                        EngineStatus::Listening(SessionMode::WriteExternal) => "h-1.5 w-1.5 rounded-full bg-red-500",
+                                        EngineStatus::Listening(SessionMode::TestPreviewOnly) => "h-1.5 w-1.5 rounded-full bg-teal-400",
+                                        EngineStatus::Error(_) => "h-1.5 w-1.5 rounded-full bg-red-500",
+                                    }
+                                }
+                                span {
+                                    match &cur_snap.status {
+                                        EngineStatus::NoModelInstalled => s.status_no_model,
+                                        EngineStatus::Idle => s.status_ready,
+                                        EngineStatus::LoadingModel(_) => s.status_loading,
+                                        EngineStatus::Listening(SessionMode::WriteExternal) => s.status_writing,
+                                        EngineStatus::Listening(SessionMode::TestPreviewOnly) => s.status_preview,
+                                        EngineStatus::Error(_) => s.status_error,
+                                    }
                                 }
                             }
                         }
                         div { class: "text-[11px] truncate {subtle_txt}",
                             if cur_settings.model_file.is_empty() {
-                                "Model: None downloaded yet"
+                                "{s.model_none}"
                             } else {
-                                "Model: {cur_settings.model_file}"
+                                "{s.model_prefix} {cur_settings.active_model_display_name()}"
                             }
                         }
                         if cur_settings.global_hotkey_enabled {
                             div { class: "text-[11px] truncate {subtle_txt}",
-                                "Hotkey: {cur_settings.global_hotkey}"
+                                "{s.hotkey_prefix} "
+                                span { dir: "ltr", class: "font-mono", "{cur_settings.global_hotkey}" }
                             }
                         }
                     }
 
-                    div { class: "flex gap-2",
+                    div { class: "flex gap-1.5",
                         button {
-                            class: if dark {
-                                "flex-1 rounded-xl border border-slate-700 bg-slate-800/70 hover:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 cursor-pointer transition"
-                            } else {
-                                "flex-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 cursor-pointer transition"
-                            },
+                            r#type: "button",
+                            class: "flex-1 {btn_secondary}",
                             onclick: move |_| {
                                 window().set_visible(false);
                             },
-                            "↘ Hide to Tray"
+                            "{s.hide_to_tray}"
                         }
                         button {
-                            class: if dark {
-                                "rounded-xl border border-slate-700 bg-slate-800/70 hover:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 cursor-pointer transition"
-                            } else {
-                                "rounded-xl border border-slate-300 bg-white hover:bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 cursor-pointer transition"
-                            },
-                            title: "Toggle Dark / Light Theme",
+                            r#type: "button",
+                            class: "{btn_secondary}",
+                            title: "{s.theme_toggle_title}",
                             onclick: {
                                 let mut apply = apply_settings.clone();
                                 move |_| {
@@ -955,28 +1485,33 @@ pub fn App() -> Element {
                                     apply(next);
                                 }
                             },
-                            if dark { "☀" } else { "🌙" }
+                            if dark {
+                                IconSun {}
+                            } else {
+                                IconMoon {}
+                            }
                         }
                     }
                 }
             }
 
-            // Main Scrollable Workspace
-            main { class: "flex-1 overflow-y-auto p-6 space-y-5",
-                // Active Download Progress Banner (visible from every tab while downloading!)
+            // Main Workspace
+            main { class: "flex-1 overflow-y-auto p-6 space-y-4",
+                // Active Download Progress Bar
                 if let Some(prog) = dl_progress() {
                     div {
                         class: if dark {
-                            "rounded-2xl border border-indigo-500/50 bg-indigo-950/40 p-4 space-y-2.5 shadow-lg"
+                            "rounded-xl border border-teal-500/40 bg-zinc-900 p-4 space-y-2"
                         } else {
-                            "rounded-2xl border border-indigo-300 bg-indigo-50 p-4 space-y-2.5 shadow-sm"
+                            "rounded-xl border border-teal-300 bg-teal-50/60 p-4 space-y-2"
                         },
                         div { class: "flex items-center justify-between gap-4",
-                            div { class: "text-sm font-semibold",
-                                "⬇ {prog.stage_label}"
+                            div { class: "text-xs font-medium flex items-center gap-2",
+                                IconDownload {}
+                                span { "{prog.stage_label}" }
                             }
                             div { class: "flex items-center gap-3",
-                                span { class: "font-mono text-xs {muted_txt}",
+                                span { dir: "ltr", class: "font-mono tabular-nums text-xs {muted_txt}",
                                     if let Some(total) = prog.total_bytes {
                                         "{(prog.downloaded_bytes as f32 / 1_048_576.0):.1} / {(total as f32 / 1_048_576.0):.1} MiB ({prog.percent():.0}%) · {prog.speed_mb_s:.1} MB/s"
                                     } else {
@@ -984,123 +1519,130 @@ pub fn App() -> Element {
                                     }
                                 }
                                 button {
-                                    class: "rounded-lg bg-rose-500/20 hover:bg-rose-500/30 px-2.5 py-1 text-xs font-semibold text-rose-400 cursor-pointer",
+                                    r#type: "button",
+                                    class: "rounded-md border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 px-2.5 py-1 text-xs font-medium text-red-400 cursor-pointer",
                                     onclick: move |_| {
                                         if let Some(flag) = dl_cancel.read().as_ref() {
                                             flag.store(true, Ordering::Relaxed);
                                         }
                                     },
-                                    "Cancel"
+                                    "{s.cancel}"
                                 }
                             }
                         }
                         div {
                             class: if dark {
-                                "h-2.5 w-full rounded-full bg-slate-800 overflow-hidden"
+                                "h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden"
                             } else {
-                                "h-2.5 w-full rounded-full bg-indigo-200 overflow-hidden"
+                                "h-1.5 w-full rounded-full bg-teal-200 overflow-hidden"
                             },
                             div {
-                                class: "h-full rounded-full bg-indigo-500 transition-all duration-100",
+                                class: "h-full rounded-full bg-teal-500 transition-all duration-100",
                                 style: "width: {prog.percent():.1}%;",
                             }
                         }
                     }
                 }
 
-                // Error Banner (from Engine or Downloader)
+                // Error Banner
                 if let Some(err) = error_banner() {
-                    div { class: "rounded-xl border border-rose-500/50 bg-rose-500/10 px-4 py-3 text-sm text-rose-400 flex items-center justify-between gap-3",
-                        span { class: "select-text", "⚠ {err}" }
+                    div { class: "rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs text-red-400 flex items-center justify-between gap-3",
+                        span { class: "select-text", "{err}" }
                         button {
-                            class: "shrink-0 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 px-2.5 py-1 text-xs font-semibold cursor-pointer",
+                            r#type: "button",
+                            class: "shrink-0 rounded-md bg-red-500/15 hover:bg-red-500/25 px-2.5 py-1 text-xs font-medium cursor-pointer",
                             onclick: move |_| error_banner.set(None),
-                            "Dismiss"
+                            "{s.dismiss}"
                         }
                     }
                 } else if let EngineStatus::Error(err) = &cur_snap.status {
-                    div { class: "rounded-xl border border-rose-500/50 bg-rose-500/10 px-4 py-3 text-sm text-rose-400 flex items-center justify-between gap-3",
-                        span { class: "select-text", "⚠ {err}" }
+                    div { class: "rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs text-red-400 flex items-center justify-between gap-3",
+                        span { class: "select-text", "{err}" }
                         button {
-                            class: "shrink-0 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 px-2.5 py-1 text-xs font-semibold cursor-pointer",
+                            r#type: "button",
+                            class: "shrink-0 rounded-md bg-red-500/15 hover:bg-red-500/25 px-2.5 py-1 text-xs font-medium cursor-pointer",
                             onclick: {
                                 let eng = engine.clone();
                                 move |_| {
                                     eng.send(EngineCommand::PreloadModel);
                                 }
                             },
-                            "Retry"
+                            "{s.retry}"
                         }
                     }
                 }
 
                 if let Some(msg) = toast_msg() {
-                    div { class: "rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-400 flex items-center justify-between",
-                        span { "✓ {msg}" }
+                    div { class: "rounded-lg border border-teal-500/35 bg-teal-500/10 px-4 py-2 text-xs font-medium text-teal-400 flex items-center justify-between gap-3",
+                        span { "{msg}" }
                         button {
-                            class: "text-emerald-300 hover:underline cursor-pointer",
+                            r#type: "button",
+                            class: "text-teal-300 hover:underline cursor-pointer",
                             onclick: move |_| toast_msg.set(None),
-                            "Dismiss"
+                            "{s.dismiss}"
                         }
                     }
                 }
 
                 match active_tab() {
                     NavTab::Studio => rsx! {
-                        // First-Time Setup Card when no speech model has been downloaded yet
+                        // Model Setup Callout (supports BOTH local .tzf/.tzf.gz AND 1-click download)
                         if !has_model_ready {
                             div {
                                 class: if dark {
-                                    "rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5 space-y-4"
+                                    "rounded-xl border border-zinc-800 bg-zinc-900/80 p-5 space-y-4"
                                 } else {
-                                    "rounded-2xl border border-amber-300 bg-amber-50 p-5 space-y-4"
+                                    "rounded-xl border border-zinc-200 bg-white p-5 space-y-4"
                                 },
                                 div { class: "flex flex-wrap items-start justify-between gap-4",
                                     div { class: "space-y-1 max-w-xl",
-                                        div { class: "text-xs font-bold uppercase tracking-wider text-amber-500",
-                                            "First-Time Setup Required"
-                                        }
-                                        h2 { class: "text-lg font-bold",
-                                            "Download a Speech Model to Begin"
-                                        }
-                                        p { class: "text-sm {muted_txt}",
-                                            "TinyASR ships with zero pre-installed models so the app stays lightweight. Download any model from "
-                                            span { class: "font-mono text-indigo-400 select-text", "{cur_settings.repo_url}" }
-                                            " to unlock 100% offline voice typing."
-                                        }
+                                        div { class: "text-xs font-medium text-amber-500", "{s.setup_tag}" }
+                                        h2 { class: "text-base font-semibold", "{s.setup_title}" }
+                                        p { class: "text-xs leading-relaxed {muted_txt}", "{s.setup_desc}" }
                                     }
-                                    button {
-                                        class: "rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-sm font-bold text-white shadow-md cursor-pointer transition",
-                                        onclick: move |_| active_tab.set(NavTab::Recognition),
-                                        "⬇ Open Model Downloader →"
+                                    div { class: "flex flex-wrap items-center gap-2",
+                                        button {
+                                            r#type: "button",
+                                            class: "{btn_secondary}",
+                                            onclick: pick_local_model_dialog.clone(),
+                                            IconFilePlus {}
+                                            span { "{s.setup_import_local}" }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 px-3.5 py-2 text-xs font-medium text-white cursor-pointer transition-colors duration-150",
+                                            onclick: move |_| active_tab.set(NavTab::Recognition),
+                                            "{s.setup_open_models}"
+                                        }
                                     }
                                 }
 
-                                // Quick 1-Click Download shortcuts for common models
-                                div { class: "grid grid-cols-1 md:grid-cols-3 gap-3 pt-1",
+                                div { class: "grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1",
                                     for quick_file in ["en-fa.tzf", "en-ru-uk.tzf", "en-es-it-pt.tzf"] {
                                         if let Some(m) = cur_models.iter().find(|item| item.file == quick_file).cloned() {
                                             div {
                                                 key: "{m.file}",
                                                 class: if dark {
-                                                    "rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 flex flex-col justify-between gap-3"
+                                                    "rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 flex items-center justify-between gap-2"
                                                 } else {
-                                                    "rounded-xl border border-slate-200 bg-white p-3.5 flex flex-col justify-between gap-3"
+                                                    "rounded-lg border border-zinc-200 bg-zinc-50 p-3 flex items-center justify-between gap-2"
                                                 },
-                                                div {
-                                                    div { class: "text-sm font-semibold", "{m.title}" }
-                                                    div { class: "text-xs {subtle_txt} mt-0.5", "{m.file} · {m.size_mb:.1} MiB" }
+                                                div { class: "min-w-0",
+                                                    div { class: "text-xs font-medium truncate", "{m.title}" }
+                                                    div { dir: "ltr", class: "font-mono tabular-nums text-[11px] {subtle_txt}", "{m.file} · {m.size_mb:.1} MiB" }
                                                 }
                                                 button {
+                                                    r#type: "button",
                                                     disabled: is_downloading,
-                                                    class: "w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-3 py-2 text-xs font-bold text-white cursor-pointer transition",
+                                                    class: "{btn_secondary} shrink-0",
                                                     onclick: {
                                                         let mut dl = start_model_download.clone();
                                                         let file = m.file.clone();
                                                         let mb = m.size_mb;
                                                         move |_| dl(file.clone(), mb)
                                                     },
-                                                    "⬇ Download ({m.size_mb:.1} MiB)"
+                                                    IconDownload {}
+                                                    span { "{s.download_btn}" }
                                                 }
                                             }
                                         }
@@ -1109,27 +1651,24 @@ pub fn App() -> Element {
                             }
                         }
 
-                        // Hero Action Card
-                        div { class: card_cls,
+                        // Primary Studio Deck + Focal Multi-Segment dBFS Meter
+                        div { class: "{panel_cls}",
                             div { class: "flex flex-wrap items-center justify-between gap-4",
-                                div { class: "space-y-1",
-                                    h1 { class: "text-xl font-bold tracking-tight",
-                                        "Write with Your Voice in Any Program"
-                                    }
-                                    p { class: "text-sm {muted_txt}",
-                                        "Click below or use the System Tray menu (\"● Start Writing in Any Program\") to dictate directly into any focused app."
-                                    }
+                                div { class: "space-y-0.5",
+                                    h1 { class: "text-lg font-semibold tracking-tight", "{s.studio_title}" }
+                                    p { class: "text-xs {muted_txt}", "{s.studio_desc}" }
                                 }
 
-                                div { class: "flex items-center gap-3",
+                                div { class: "flex items-center gap-2.5",
                                     button {
+                                        r#type: "button",
                                         disabled: is_loading,
                                         class: if is_writing {
-                                            "rounded-xl bg-rose-600 hover:bg-rose-500 px-5 py-3 text-sm font-bold text-white shadow-lg shadow-rose-600/30 flex items-center gap-2 cursor-pointer transition"
+                                            "rounded-lg bg-red-600 hover:bg-red-500 px-4 py-2.5 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-colors duration-150"
                                         } else if !has_model_ready {
-                                            "rounded-xl bg-amber-500 hover:bg-amber-400 px-5 py-3 text-sm font-bold text-slate-950 shadow-md flex items-center gap-2 cursor-pointer transition"
+                                            "rounded-lg bg-amber-500 hover:bg-amber-400 px-4 py-2.5 text-xs font-semibold text-zinc-950 flex items-center gap-2 cursor-pointer transition-colors duration-150"
                                         } else {
-                                            "rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-5 py-3 text-sm font-bold text-white shadow-lg shadow-indigo-600/30 flex items-center gap-2 cursor-pointer transition"
+                                            "rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-colors duration-150"
                                         },
                                         onclick: {
                                             let eng = engine.clone();
@@ -1146,25 +1685,31 @@ pub fn App() -> Element {
                                                 }
                                             }
                                         },
+                                        span {
+                                            class: if is_writing {
+                                                "h-2 w-2 rounded-[2px] bg-white"
+                                            } else {
+                                                "h-2 w-2 rounded-full bg-current"
+                                            }
+                                        }
                                         if is_writing {
-                                            "■ Stop Writing"
+                                            "{s.btn_stop_writing}"
                                         } else if is_loading {
-                                            "⏳ Loading Speech Model…"
+                                            "{s.btn_loading_model}"
                                         } else if !has_model_ready {
-                                            "⬇ Download Model First"
+                                            "{s.btn_select_model_first}"
                                         } else {
-                                            "● Start Writing in Any Program"
+                                            "{s.btn_start_writing}"
                                         }
                                     }
 
                                     button {
+                                        r#type: "button",
                                         disabled: is_loading || !has_model_ready,
                                         class: if is_testing {
-                                            "rounded-xl border border-sky-500 bg-sky-500/20 px-4 py-3 text-sm font-semibold text-sky-300 cursor-pointer transition"
-                                        } else if dark {
-                                            "rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-45 px-4 py-3 text-sm font-semibold text-slate-200 cursor-pointer transition"
+                                            "rounded-lg border border-teal-500 bg-teal-500/15 px-3.5 py-2.5 text-xs font-medium text-teal-400 cursor-pointer transition-colors duration-150"
                                         } else {
-                                            "rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 disabled:opacity-45 px-4 py-3 text-sm font-semibold text-slate-800 cursor-pointer transition"
+                                            format!("{btn_secondary} py-2.5 px-3.5")
                                         },
                                         onclick: {
                                             let eng = engine.clone();
@@ -1176,142 +1721,125 @@ pub fn App() -> Element {
                                                 }
                                             }
                                         },
-                                        if is_testing { "■ Stop Mic Test" } else { "🎙 Test Mic Here" }
+                                        if is_testing { "{s.btn_stop_test}" } else { "{s.btn_test_mic}" }
                                     }
                                 }
                             }
 
-                            // Live Audio Meter & Active Target Window Bar
-                            div { class: "mt-5 pt-4 border-t border-slate-800/50 grid grid-cols-1 md:grid-cols-3 gap-4",
-                                div { class: "space-y-1.5",
+                            // Studio Focal Point: 24-Segment Signal Meter + Telemetry Strip
+                            div { class: "mt-5 pt-4 border-t {divider_cls} grid grid-cols-1 lg:grid-cols-12 gap-5 items-start",
+                                div { class: "lg:col-span-6 space-y-2",
                                     div { class: "flex items-center justify-between text-xs",
-                                        span { class: muted_txt, "Microphone Input Level" }
-                                        span { class: "font-mono text-[11px] {muted_txt}",
+                                        span { class: "font-medium", "{s.meter_label}" }
+                                        span { dir: "ltr", class: "font-mono tabular-nums text-[11px] {muted_txt}",
                                             if cur_snap.status.is_listening() {
                                                 "{meter_db():.0} dBFS"
                                             } else {
-                                                "Idle"
+                                                "{s.meter_idle}"
                                             }
                                         }
                                     }
-                                    div {
-                                        class: if dark {
-                                            "h-2.5 w-full rounded-full bg-slate-800 overflow-hidden"
-                                        } else {
-                                            "h-2.5 w-full rounded-full bg-slate-200 overflow-hidden"
-                                        },
-                                        div {
-                                            class: if meter_pct() > 0.85 {
-                                                "h-full rounded-full bg-rose-500 transition-all duration-75"
-                                            } else if meter_pct() > 0.6 {
-                                                "h-full rounded-full bg-amber-400 transition-all duration-75"
-                                            } else {
-                                                "h-full rounded-full bg-emerald-500 transition-all duration-75"
-                                            },
-                                            style: "width: {(meter_pct() * 100.0):.1}%;",
-                                        }
+                                    StudioSignalMeter {
+                                        db: meter_db(),
+                                        pct: meter_pct(),
+                                        active: cur_snap.status.is_listening(),
+                                        dark: dark,
                                     }
                                     div { class: "text-[11px] truncate {subtle_txt}",
                                         if !cur_snap.active_mic_name.is_empty() {
-                                            "Input: {cur_snap.active_mic_name} ({cur_snap.active_mic_rate} Hz)"
+                                            "{s.input_active_prefix} {cur_snap.active_mic_name} ({cur_snap.active_mic_rate} Hz)"
                                         } else if let Some(sel) = &cur_settings.selected_mic {
-                                            "Selected: {sel}"
+                                            "{s.input_selected_prefix} {sel}"
                                         } else {
-                                            "Selected: System Default Microphone"
+                                            "{s.input_selected_prefix} {s.input_sys_default}"
                                         }
                                     }
                                 }
 
-                                div { class: "space-y-1",
-                                    div { class: "text-xs {muted_txt}", "Active Language & Model" }
-                                    div { class: "text-sm font-semibold truncate",
+                                div { class: "lg:col-span-3 space-y-1",
+                                    div { class: "text-xs {muted_txt}", "{s.active_lang_model_label}" }
+                                    div { class: "text-sm font-medium truncate",
                                         if !has_model_ready {
-                                            "No model downloaded yet"
+                                            "{s.no_model_selected}"
                                         } else if !cur_snap.active_lang.is_empty() {
-                                            "{language_display_name(&cur_snap.active_lang)}"
+                                            "{language_display_name_i18n(&cur_snap.active_lang, ui_lang)}"
                                         } else {
-                                            "{language_display_name(&cur_settings.language)}"
+                                            "{language_display_name_i18n(&cur_settings.language, ui_lang)}"
                                         }
                                     }
-                                    div { class: "text-[11px] {subtle_txt}",
-                                        if let Some(loaded) = &cur_snap.loaded_model_file {
-                                            "Ready: {loaded} ({cur_snap.model_load_ms} ms)"
+                                    div { class: "text-[11px] truncate {subtle_txt}",
+                                        if cur_snap.loaded_model_file.is_some() {
+                                            "{s.ready_model_prefix} {cur_settings.active_model_display_name()} ({cur_snap.model_load_ms} ms)"
                                         } else if !has_model_ready {
-                                            "Click 'Models & Languages' to download"
+                                            "{s.open_models_hint}"
                                         } else {
-                                            "Preparing {cur_settings.model_file}…"
+                                            "{s.preparing_model_prefix} {cur_settings.active_model_display_name()}…"
                                         }
                                     }
                                 }
 
-                                div { class: "space-y-1",
-                                    div { class: "text-xs {muted_txt}", "Active Target Window" }
-                                    div { class: "text-sm font-semibold truncate",
-                                        "{cur_snap.active_window.display_label()}"
+                                div { class: "lg:col-span-3 space-y-1",
+                                    div { class: "text-xs {muted_txt}", "{s.target_window_label}" }
+                                    div { class: "text-sm font-medium truncate",
+                                        "{cur_snap.active_window.display_label_i18n(ui_lang)}"
                                     }
-                                    div { class: "text-[11px] {subtle_txt}",
-                                        "Words written this session: {cur_snap.words_written_count}"
+                                    div { class: "text-[11px] tabular-nums {subtle_txt}",
+                                        "{s.words_written_prefix} {cur_snap.words_written_count}"
                                     }
                                 }
                             }
                         }
 
-                        // Live Transcript Stream Card
-                        div { class: card_cls,
+                        // Transcript Stream Panel
+                        div { class: "{panel_cls}",
                             div { class: "flex items-center justify-between mb-3",
                                 div { class: "flex items-center gap-2.5",
-                                    h2 { class: "text-sm font-bold uppercase tracking-wider {muted_txt}",
-                                        "Live Recognition Transcript"
-                                    }
+                                    h2 { class: "text-sm font-semibold", "{s.transcript_title}" }
                                     if let Some(eou) = cur_snap.last_eou_prob {
                                         span {
+                                            dir: "ltr",
                                             class: if dark {
-                                                "rounded-full bg-slate-800 px-2.5 py-0.5 text-[11px] text-slate-300 font-mono"
+                                                "rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300 font-mono tabular-nums"
                                             } else {
-                                                "rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] text-slate-600 font-mono"
+                                                "rounded bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-600 font-mono tabular-nums"
                                             },
-                                            "EOU: {(eou * 100.0):.0}%"
+                                            "EOU {(eou * 100.0):.0}%"
                                         }
                                     }
                                 }
                                 div { class: "flex items-center gap-2",
                                     button {
-                                        class: if dark {
-                                            "rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
-                                        } else {
-                                            "rounded-lg border border-slate-300 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 cursor-pointer"
-                                        },
+                                        r#type: "button",
+                                        class: "{btn_secondary}",
                                         onclick: {
                                             let segs = cur_snap.segments.clone();
                                             move |_| {
                                                 let full: String = segs
                                                     .iter()
-                                                    .map(|s| s.text.as_str())
+                                                    .map(|seg| seg.text.as_str())
                                                     .collect::<Vec<_>>()
                                                     .join(" ");
                                                 if !full.is_empty()
                                                     && let Ok(mut cb) = arboard::Clipboard::new()
                                                     && cb.set_text(full).is_ok()
                                                 {
-                                                    toast_msg.set(Some("Copied transcript to clipboard".into()));
+                                                    let l = settings.read().ui_lang;
+                                                    toast_msg.set(Some(tr(l).toast_copied.to_string()));
                                                 }
                                             }
                                         },
-                                        "Copy All"
+                                        "{s.copy_all}"
                                     }
                                     button {
-                                        class: if dark {
-                                            "rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 cursor-pointer"
-                                        } else {
-                                            "rounded-lg border border-slate-300 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 cursor-pointer"
-                                        },
+                                        r#type: "button",
+                                        class: "{btn_secondary}",
                                         onclick: {
                                             let eng = engine.clone();
                                             move |_| {
                                                 eng.send(EngineCommand::ClearTranscript);
                                             }
                                         },
-                                        "Clear"
+                                        "{s.clear}"
                                     }
                                 }
                             }
@@ -1319,24 +1847,28 @@ pub fn App() -> Element {
                             div {
                                 dir: "auto",
                                 class: if dark {
-                                    "min-h-44 max-h-60 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2.5 select-text text-base leading-relaxed"
+                                    "min-h-44 max-h-64 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-4 space-y-2 select-text text-sm leading-relaxed"
                                 } else {
-                                    "min-h-44 max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5 select-text text-base leading-relaxed"
+                                    "min-h-44 max-h-64 overflow-y-auto rounded-lg border border-zinc-200 bg-zinc-50 p-4 space-y-2 select-text text-sm leading-relaxed"
                                 },
                                 if cur_snap.segments.is_empty()
                                     && cur_snap.partial_open.is_empty()
                                     && cur_snap.partial_tail.is_empty()
                                 {
-                                    div { class: "h-32 flex flex-col items-center justify-center text-center {subtle_txt} text-sm",
-                                        p { "No speech transcribed yet." }
-                                        p { class: "text-xs mt-1",
-                                            "Download a model, then click \"🎙 Test Mic Here\" or \"● Start Writing in Any Program\"."
-                                        }
+                                    div { class: "h-32 flex flex-col items-center justify-center text-center {subtle_txt} text-xs",
+                                        p { class: "font-medium", "{s.transcript_empty_title}" }
+                                        p { class: "mt-1", "{s.transcript_empty_hint}" }
                                     }
                                 } else {
                                     for (idx, seg) in cur_snap.segments.iter().enumerate() {
                                         div { key: "{idx}", class: "flex items-baseline gap-2.5",
-                                            span { class: "shrink-0 font-mono text-[11px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-400",
+                                            span {
+                                                dir: "ltr",
+                                                class: if dark {
+                                                    "shrink-0 font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400"
+                                                } else {
+                                                    "shrink-0 font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded bg-zinc-200/80 text-zinc-600"
+                                                },
                                                 "{seg.timestamp_label} · {seg.lang}"
                                             }
                                             span { dir: "auto", "{seg.text}" }
@@ -1344,11 +1876,11 @@ pub fn App() -> Element {
                                     }
                                     if !cur_snap.partial_open.is_empty() || !cur_snap.partial_tail.is_empty() {
                                         div { class: "flex items-baseline gap-2.5 pt-1",
-                                            span { class: "shrink-0 font-mono text-[11px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400",
-                                                "LIVE"
+                                            span { class: "shrink-0 font-mono text-[11px] px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-400",
+                                                "{s.live_tag}"
                                             }
                                             span { dir: "auto",
-                                                span { class: "font-medium text-indigo-400", "{cur_snap.partial_open}" }
+                                                span { class: "font-medium text-teal-400", "{cur_snap.partial_open}" }
                                                 if !cur_snap.partial_open.is_empty() && !cur_snap.partial_tail.is_empty() {
                                                     span { " " }
                                                 }
@@ -1360,20 +1892,16 @@ pub fn App() -> Element {
                             }
                         }
 
-                        // Scratchpad Card
-                        div { class: card_cls,
-                            div { class: "flex items-center justify-between mb-2",
-                                label { class: "text-xs font-bold uppercase tracking-wider {muted_txt}",
-                                    "Quick Notes / Scratchpad"
-                                }
-                                span { class: "text-xs {subtle_txt}",
-                                    "Close window [×] at any time — reopen or quit from the System Tray menu"
-                                }
+                        // Scratchpad Panel
+                        div { class: "{panel_cls}",
+                            div { class: "flex flex-wrap items-center justify-between gap-2 mb-2",
+                                label { class: "text-xs font-medium", "{s.scratchpad_title}" }
+                                span { class: "text-[11px] {subtle_txt}", "{s.scratchpad_hint}" }
                             }
                             textarea {
                                 dir: "auto",
                                 rows: "3",
-                                placeholder: "Optional scratchpad for editing or testing text…",
+                                placeholder: "{s.scratchpad_placeholder}",
                                 class: "{input_cls} select-text resize-none",
                                 value: "{scratchpad}",
                                 oninput: move |ev| scratchpad.set(ev.value()),
@@ -1382,43 +1910,41 @@ pub fn App() -> Element {
                     },
 
                     NavTab::Microphone => rsx! {
-                        div { class: card_cls,
-                            div { class: "flex items-center justify-between mb-4",
+                        div { class: "{panel_cls}",
+                            div { class: "flex items-center justify-between gap-4 mb-5",
                                 div {
-                                    h2 { class: "text-lg font-bold", "Microphone & Input Signal" }
-                                    p { class: "text-sm {muted_txt}",
-                                        "Choose which hardware or PipeWire/PulseAudio microphone TinyASR listens to."
-                                    }
+                                    h2 { class: "text-base font-semibold", "{s.mic_title}" }
+                                    p { class: "text-xs {muted_txt} mt-0.5", "{s.mic_desc}" }
                                 }
                                 button {
-                                    class: if dark {
-                                        "rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-200 cursor-pointer"
-                                    } else {
-                                        "rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-800 cursor-pointer"
-                                    },
+                                    r#type: "button",
+                                    class: "{btn_secondary}",
                                     onclick: {
                                         let rebuild = rebuild_tray.clone();
                                         move |_| {
                                             let found = list_microphones();
-                                            let s = settings.read().clone();
+                                            let s_cur = settings.read().clone();
                                             let mdls = models.read().clone();
                                             let writing = snap.read().status.is_writing_external();
-                                            rebuild(&s, &found, &mdls, writing);
+                                            rebuild(&s_cur, &found, &mdls, writing);
                                             mics.set(found);
-                                            toast_msg.set(Some("Refreshed microphone device list".into()));
+                                            toast_msg.set(Some(tr(s_cur.ui_lang).toast_mics_refreshed.to_string()));
                                         }
                                     },
-                                    "↻ Refresh Microphones"
+                                    "{s.refresh_mics}"
                                 }
                             }
 
                             div { class: "space-y-5",
-                                div { class: "space-y-2",
-                                    label { class: "block text-sm font-semibold", "Input Microphone Device" }
+                                div { class: "space-y-1.5",
+                                    label { class: "block text-xs font-medium", "{s.mic_device_label}" }
                                     CustomSelect {
                                         options: mic_options,
                                         value: cur_settings.selected_mic.clone().unwrap_or_default(),
                                         dark: dark,
+                                        is_rtl: is_rtl,
+                                        placeholder: s.select_placeholder.to_string(),
+                                        empty_label: s.no_options.to_string(),
                                         on_change: {
                                             let mut apply = apply_settings.clone();
                                             move |val: String| {
@@ -1430,19 +1956,20 @@ pub fn App() -> Element {
                                     }
                                 }
 
-                                div { class: "space-y-2",
-                                    div { class: "flex items-center justify-between text-sm",
-                                        label { class: "font-semibold", "Microphone Pre-Amp Gain" }
-                                        span { class: "font-mono text-indigo-400 font-semibold",
+                                div { class: "space-y-1.5",
+                                    div { class: "flex items-center justify-between text-xs",
+                                        label { class: "font-medium", "{s.mic_gain_label}" }
+                                        span { dir: "ltr", class: "font-mono tabular-nums text-teal-400 font-medium",
                                             "{(cur_settings.mic_gain * 100.0):.0}% ({cur_settings.mic_gain:.2}×)"
                                         }
                                     }
                                     input {
+                                        dir: "ltr",
                                         r#type: "range",
                                         min: "25",
                                         max: "400",
                                         step: "5",
-                                        class: "w-full accent-indigo-500 cursor-pointer",
+                                        class: "w-full accent-teal-500 cursor-pointer",
                                         value: "{(cur_settings.mic_gain * 100.0).round() as i32}",
                                         oninput: {
                                             let mut apply = apply_settings.clone();
@@ -1455,28 +1982,27 @@ pub fn App() -> Element {
                                             }
                                         },
                                     }
-                                    p { class: "text-xs {subtle_txt}",
-                                        "100% (1.00×) preserves raw microphone signal (recommended for Silero VAD). Raise if your mic is unusually quiet."
-                                    }
+                                    p { class: "text-xs {subtle_txt}", "{s.mic_gain_hint}" }
                                 }
 
-                                div { class: "space-y-2",
-                                    div { class: "flex items-center justify-between text-sm",
-                                        label { class: "font-semibold", "Background Noise Floor Gate" }
-                                        span { class: "font-mono text-indigo-400 font-semibold",
+                                div { class: "space-y-1.5",
+                                    div { class: "flex items-center justify-between text-xs",
+                                        label { class: "font-medium", "{s.noise_gate_label}" }
+                                        span { dir: "ltr", class: "font-mono tabular-nums text-teal-400 font-medium",
                                             if cur_settings.noise_gate_db <= -79.0 {
-                                                "Off (-80 dB)"
+                                                "{s.noise_gate_off}"
                                             } else {
                                                 "{cur_settings.noise_gate_db:.0} dBFS"
                                             }
                                         }
                                     }
                                     input {
+                                        dir: "ltr",
                                         r#type: "range",
                                         min: "-80",
                                         max: "-30",
                                         step: "1",
-                                        class: "w-full accent-indigo-500 cursor-pointer",
+                                        class: "w-full accent-teal-500 cursor-pointer",
                                         value: "{cur_settings.noise_gate_db.round() as i32}",
                                         oninput: {
                                             let mut apply = apply_settings.clone();
@@ -1489,42 +2015,156 @@ pub fn App() -> Element {
                                             }
                                         },
                                     }
-                                    p { class: "text-xs {subtle_txt}",
-                                        "TinyASR includes built-in neural Silero VAD. Gently raising this attenuates constant fan or room hum."
-                                    }
+                                    p { class: "text-xs {subtle_txt}", "{s.noise_gate_hint}" }
                                 }
                             }
                         }
                     },
 
                     NavTab::Recognition => rsx! {
-                        // Model Downloader & Manager Card
-                        div { class: card_cls,
+                        // Local User Models Panel (.tzf & .tzf.gz + Local/Remote Silero VAD)
+                        div { class: "{panel_cls} space-y-4",
+                            div { class: "flex flex-wrap items-start justify-between gap-3",
+                                div {
+                                    h2 { class: "text-base font-semibold", "{s.local_models_title}" }
+                                    p { class: "text-xs {muted_txt} mt-0.5", "{s.local_models_desc}" }
+                                }
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 px-3 py-2 text-xs font-medium text-white cursor-pointer transition-colors duration-150",
+                                        onclick: pick_local_model_dialog.clone(),
+                                        IconFilePlus {}
+                                        span { "{s.btn_add_local_model}" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "{btn_secondary}",
+                                        onclick: pick_models_folder_dialog,
+                                        IconFolder {}
+                                        span { "{s.btn_browse_models_dir}" }
+                                    }
+                                }
+                            }
+
+                            // Direct File Path Input (works everywhere even without portal dialog)
+                            div { class: "flex gap-2",
+                                input {
+                                    dir: "ltr",
+                                    r#type: "text",
+                                    placeholder: "{s.local_path_placeholder}",
+                                    class: "{input_cls} font-mono text-xs select-text",
+                                    value: "{manual_local_path}",
+                                    oninput: move |ev| manual_local_path.set(ev.value()),
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: manual_local_path.read().trim().is_empty(),
+                                    class: "{btn_secondary} shrink-0",
+                                    onclick: {
+                                        let mut reg = register_local_model_path.clone();
+                                        move |_| {
+                                            let p = manual_local_path.read().trim().to_string();
+                                            if !p.is_empty() {
+                                                reg(PathBuf::from(p));
+                                                manual_local_path.set(String::new());
+                                            }
+                                        }
+                                    },
+                                    "{s.btn_add_path}"
+                                }
+                            }
+
+                            // Silero VAD Status & Actions (essential for offline/local .tzf users)
+                            div {
+                                class: if dark {
+                                    "rounded-lg border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                                } else {
+                                    "rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                                },
+                                div { class: "flex items-center gap-2 text-xs",
+                                    span {
+                                        class: if has_vad_ready {
+                                            "h-2 w-2 rounded-full bg-teal-500"
+                                        } else {
+                                            "h-2 w-2 rounded-full bg-amber-400"
+                                        }
+                                    }
+                                    span {
+                                        class: if has_vad_ready { muted_txt } else { "text-amber-400 font-medium" },
+                                        if has_vad_ready { "{s.vad_status_ready}" } else { "{s.vad_status_missing}" }
+                                    }
+                                }
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    button {
+                                        r#type: "button",
+                                        class: "{btn_secondary}",
+                                        onclick: pick_local_vad_dialog,
+                                        "{s.btn_select_local_vad}"
+                                    }
+                                    if !has_vad_ready {
+                                        button {
+                                            r#type: "button",
+                                            disabled: is_downloading,
+                                            class: "inline-flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 px-3 py-1.5 text-xs font-medium text-white cursor-pointer",
+                                            onclick: start_vad_download,
+                                            IconDownload {}
+                                            span { "{s.btn_download_vad}" }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Custom Models Directory row if customized
+                            if !cur_settings.custom_models_dir.trim().is_empty() {
+                                div { class: "flex items-center justify-between gap-2 text-xs {muted_txt}",
+                                    span {
+                                        "{s.custom_dir_label}: "
+                                        span { dir: "ltr", class: "font-mono select-text", "{cur_settings.custom_models_dir}" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "{btn_secondary}",
+                                        onclick: {
+                                            let mut apply = apply_settings.clone();
+                                            move |_| {
+                                                let mut next = settings.read().clone();
+                                                next.custom_models_dir.clear();
+                                                apply(next);
+                                            }
+                                        },
+                                        "{s.reset}"
+                                    }
+                                }
+                            }
+                        }
+
+                        // Model Catalog & Installed Models Panel
+                        div { class: "{panel_cls}",
                             div { class: "flex flex-wrap items-start justify-between gap-4 mb-4",
                                 div {
-                                    h2 { class: "text-lg font-bold", "Download & Manage Speech Models" }
-                                    p { class: "text-sm {muted_txt}",
-                                        "Models are downloaded directly from the official repository and stored in "
-                                        span { class: "font-mono text-xs select-text", "{cur_settings.resolve_models_dir().display()}" }
+                                    h2 { class: "text-base font-semibold", "{s.models_title}" }
+                                    p { class: "text-xs {muted_txt} mt-0.5",
+                                        "{s.models_desc_prefix} "
+                                        span { dir: "ltr", class: "font-mono select-text", "{cur_settings.resolve_models_dir().display()}" }
                                     }
                                 }
                                 span {
                                     class: if dark {
-                                        "rounded-full bg-slate-800 px-3 py-1 text-xs font-semibold text-slate-300"
+                                        "rounded-md bg-zinc-800 px-2.5 py-1 text-xs font-mono tabular-nums text-zinc-300"
                                     } else {
-                                        "rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700"
+                                        "rounded-md bg-zinc-100 px-2.5 py-1 text-xs font-mono tabular-nums text-zinc-700"
                                     },
-                                    "{downloaded_count} / {cur_models.len()} Installed"
+                                    "{downloaded_count} / {cur_models.len()} {s.installed_suffix}"
                                 }
                             }
 
                             // Repository URL input
-                            div { class: "mb-5 space-y-1.5",
-                                label { class: "block text-xs font-bold uppercase tracking-wider {muted_txt}",
-                                    "Model Repository URL"
-                                }
+                            div { class: "mb-4 space-y-1",
+                                label { class: "block text-xs font-medium {muted_txt}", "{s.repo_url_label}" }
                                 div { class: "flex gap-2",
                                     input {
+                                        dir: "ltr",
                                         r#type: "text",
                                         class: "{input_cls} font-mono text-xs select-text",
                                         value: "{cur_settings.repo_url}",
@@ -1544,11 +2184,8 @@ pub fn App() -> Element {
                                     }
                                     if cur_settings.repo_url != DEFAULT_REPO_URL {
                                         button {
-                                            class: if dark {
-                                                "shrink-0 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-semibold cursor-pointer"
-                                            } else {
-                                                "shrink-0 rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 px-3 py-2 text-xs font-semibold cursor-pointer"
-                                            },
+                                            r#type: "button",
+                                            class: "{btn_secondary} shrink-0",
                                             onclick: {
                                                 let mut apply = apply_settings.clone();
                                                 move |_| {
@@ -1557,13 +2194,13 @@ pub fn App() -> Element {
                                                     apply(next);
                                                 }
                                             },
-                                            "Reset"
+                                            "{s.reset}"
                                         }
                                     }
                                 }
                             }
 
-                            // Grid of all 11 downloadable models
+                            // Grid of Local + Downloadable Models
                             div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
                                 for m in cur_models.iter() {
                                     {
@@ -1572,46 +2209,62 @@ pub fn App() -> Element {
                                             .read()
                                             .as_ref()
                                             .is_some_and(|p| p.model_file == m.file);
-                                        let card_border = if is_selected {
+                                        let item_cls = if is_selected {
                                             if dark {
-                                                "rounded-xl border-2 border-indigo-500 bg-indigo-950/25 p-4 flex flex-col justify-between gap-3"
+                                                "rounded-lg border border-teal-500 bg-teal-950/20 p-3.5 flex flex-col justify-between gap-3"
                                             } else {
-                                                "rounded-xl border-2 border-indigo-500 bg-indigo-50/50 p-4 flex flex-col justify-between gap-3"
+                                                "rounded-lg border border-teal-600 bg-teal-50/50 p-3.5 flex flex-col justify-between gap-3"
                                             }
                                         } else if dark {
-                                            "rounded-xl border border-slate-800 bg-slate-950/60 p-4 flex flex-col justify-between gap-3"
+                                            "rounded-lg border border-zinc-800 bg-zinc-950/60 p-3.5 flex flex-col justify-between gap-3"
                                         } else {
-                                            "rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-col justify-between gap-3"
+                                            "rounded-lg border border-zinc-200 bg-zinc-50/70 p-3.5 flex flex-col justify-between gap-3"
                                         };
 
                                         rsx! {
-                                            div { key: "{m.file}", class: card_border,
+                                            div { key: "{m.file}", class: item_cls,
                                                 div { class: "space-y-1",
                                                     div { class: "flex items-start justify-between gap-2",
-                                                        div { class: "text-sm font-bold", "{m.title}" }
-                                                        if m.available_on_disk {
-                                                            span { class: "shrink-0 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-400",
-                                                                "✓ Downloaded"
+                                                        div { class: "text-sm font-medium", "{m.title}" }
+                                                        div { class: "shrink-0 flex items-center gap-1.5",
+                                                            if m.is_user_local {
+                                                                span { class: "rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300",
+                                                                    "{s.badge_local}"
+                                                                }
                                                             }
-                                                        } else {
-                                                            span { class: "shrink-0 font-mono text-xs {subtle_txt}",
-                                                                "{m.size_mb:.1} MiB"
+                                                            if m.available_on_disk {
+                                                                span { class: "rounded bg-teal-500/15 px-1.5 py-0.5 text-[10px] font-medium text-teal-400",
+                                                                    "{s.badge_installed}"
+                                                                }
+                                                            } else if m.model_file_present {
+                                                                span { class: "rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400",
+                                                                    "{s.badge_needs_vad}"
+                                                                }
+                                                            } else {
+                                                                span { dir: "ltr", class: "font-mono tabular-nums text-xs {subtle_txt}",
+                                                                    "{m.size_mb:.1} MiB"
+                                                                }
                                                             }
                                                         }
                                                     }
-                                                    div { class: "text-xs font-mono {subtle_txt}",
-                                                        "{m.file}.gz · Languages: {m.langs.join(\", \")}"
+                                                    div { dir: "ltr", class: "text-[11px] font-mono truncate {subtle_txt}",
+                                                        if m.langs.is_empty() {
+                                                            "{m.display_file} · {m.size_mb:.1} MiB"
+                                                        } else {
+                                                            "{m.display_file} · [{m.langs.join(\", \")}]"
+                                                        }
                                                     }
                                                 }
 
-                                                div { class: "flex items-center gap-2 pt-1",
-                                                    if m.available_on_disk {
+                                                div { class: "flex items-center gap-2 pt-0.5",
+                                                    if m.model_file_present {
                                                         button {
-                                                            disabled: is_selected,
+                                                            r#type: "button",
+                                                            disabled: is_selected || !m.available_on_disk,
                                                             class: if is_selected {
-                                                                "flex-1 rounded-lg bg-emerald-600/25 border border-emerald-500/40 px-3 py-2 text-xs font-bold text-emerald-300 cursor-default"
+                                                                "flex-1 rounded-lg border border-teal-500/40 bg-teal-500/15 px-3 py-1.5 text-xs font-medium text-teal-400 cursor-default"
                                                             } else {
-                                                                "flex-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-2 text-xs font-bold text-white cursor-pointer transition"
+                                                                "flex-1 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 px-3 py-1.5 text-xs font-medium text-white cursor-pointer transition-colors duration-150"
                                                             },
                                                             onclick: {
                                                                 let mut apply = apply_settings.clone();
@@ -1623,45 +2276,46 @@ pub fn App() -> Element {
                                                                     apply(next);
                                                                 }
                                                             },
-                                                            if is_selected { "✓ Active Model" } else { "Use This Model" }
+                                                            if is_selected { "✓ {s.btn_active_model}" } else { "{s.btn_use_model}" }
                                                         }
                                                         button {
+                                                            r#type: "button",
                                                             disabled: is_downloading,
-                                                            class: if dark {
-                                                                "rounded-lg border border-slate-700 bg-slate-900 hover:bg-rose-600/20 hover:border-rose-500/50 hover:text-rose-400 px-3 py-2 text-xs font-semibold text-slate-400 cursor-pointer transition"
-                                                            } else {
-                                                                "rounded-lg border border-slate-300 bg-white hover:bg-rose-50 hover:text-rose-600 px-3 py-2 text-xs font-semibold text-slate-600 cursor-pointer transition"
-                                                            },
-                                                            title: "Delete downloaded model from disk",
+                                                            class: "{btn_secondary} hover:text-red-400",
                                                             onclick: {
                                                                 let mut apply = apply_settings.clone();
                                                                 let file = m.file.clone();
+                                                                let is_ext = m.is_user_local && std::path::Path::new(&m.file).is_file();
                                                                 move |_| {
-                                                                    let cur = settings.read().clone();
-                                                                    let dir = cur.resolve_models_dir();
-                                                                    if let Err(e) = delete_model_from_disk(&dir, &file) {
-                                                                        error_banner.set(Some(format!("Failed deleting {file}: {e}")));
-                                                                        return;
+                                                                    let mut next = settings.read().clone();
+                                                                    if is_ext {
+                                                                        // Unlink user's external local file from list without deleting their file on disk
+                                                                        next.custom_model_paths.retain(|p| p != &file);
+                                                                    } else {
+                                                                        let dir = next.resolve_models_dir();
+                                                                        if let Err(e) = delete_model_from_disk(&dir, &file) {
+                                                                            error_banner.set(Some(format!("Failed deleting {file}: {e}")));
+                                                                            return;
+                                                                        }
                                                                     }
-                                                                    let mut next = cur;
                                                                     if next.model_file == file {
-                                                                        next.model_file = first_installed_model(&dir).unwrap_or_default();
+                                                                        next.model_file = first_installed_model(&next).unwrap_or_default();
                                                                         next.language = "auto".to_string();
                                                                     }
                                                                     apply(next);
-                                                                    toast_msg.set(Some(format!("Removed '{file}' from disk.")));
                                                                 }
                                                             },
-                                                            "Delete"
+                                                            if m.is_user_local && std::path::Path::new(&m.file).is_file() {
+                                                                "{s.btn_remove_local}"
+                                                            } else {
+                                                                "{s.btn_delete_model}"
+                                                            }
                                                         }
                                                     } else {
                                                         button {
+                                                            r#type: "button",
                                                             disabled: is_downloading,
-                                                            class: if this_downloading {
-                                                                "w-full rounded-lg bg-indigo-600/50 px-3 py-2 text-xs font-bold text-white cursor-wait"
-                                                            } else {
-                                                                "w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 px-3 py-2 text-xs font-bold text-white cursor-pointer transition"
-                                                            },
+                                                            class: "w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-45 px-3 py-1.5 text-xs font-medium text-white cursor-pointer transition-colors duration-150",
                                                             onclick: {
                                                                 let mut dl = start_model_download.clone();
                                                                 let file = m.file.clone();
@@ -1669,9 +2323,10 @@ pub fn App() -> Element {
                                                                 move |_| dl(file.clone(), mb)
                                                             },
                                                             if this_downloading {
-                                                                "⏳ Downloading…"
+                                                                "{s.btn_downloading}"
                                                             } else {
-                                                                "⬇ Download Model ({m.size_mb:.1} MiB)"
+                                                                IconDownload {}
+                                                                span { "{s.download_btn} ({m.size_mb:.1} MiB)" }
                                                             }
                                                         }
                                                     }
@@ -1683,18 +2338,20 @@ pub fn App() -> Element {
                             }
                         }
 
-                        // Decoder & Language Parameters Card
-                        div { class: card_cls,
-                            h3 { class: "text-base font-bold mb-4", "Recognition Language & Decoder Settings" }
-                            div { class: "space-y-5",
-                                div { class: "space-y-2",
-                                    label { class: "block text-sm font-semibold", "Recognition Language" }
+                        // Language & Decoder Parameters
+                        div { class: "{panel_cls}",
+                            h3 { class: "text-base font-semibold mb-4", "{s.decoder_title}" }
+                            div { class: "space-y-4",
+                                div { class: "space-y-1.5",
+                                    label { class: "block text-xs font-medium", "{s.rec_lang_label}" }
                                     CustomSelect {
                                         options: lang_options,
                                         value: cur_settings.language.clone(),
                                         dark: dark,
+                                        is_rtl: is_rtl,
                                         disabled: !has_model_ready,
-                                        placeholder: "Download a model first…".to_string(),
+                                        placeholder: s.rec_lang_placeholder.to_string(),
+                                        empty_label: s.no_options.to_string(),
                                         on_change: {
                                             let mut apply = apply_settings.clone();
                                             move |val: String| {
@@ -1704,18 +2361,19 @@ pub fn App() -> Element {
                                             }
                                         },
                                     }
-                                    p { class: "text-xs {subtle_txt}",
-                                        "Selecting a single language skips multi-language comparison passes and runs fastest."
-                                    }
+                                    p { class: "text-xs {subtle_txt}", "{s.rec_lang_hint}" }
                                 }
 
                                 div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
-                                    div { class: "space-y-2",
-                                        label { class: "block text-sm font-semibold", "Full-Context Beam Width" }
+                                    div { class: "space-y-1.5",
+                                        label { class: "block text-xs font-medium", "{s.beam_label}" }
                                         CustomSelect {
                                             options: beam_options,
                                             value: cur_settings.beam_size.to_string(),
                                             dark: dark,
+                                            is_rtl: is_rtl,
+                                            placeholder: s.select_placeholder.to_string(),
+                                            empty_label: s.no_options.to_string(),
                                             on_change: {
                                                 let mut apply = apply_settings.clone();
                                                 move |val: String| {
@@ -1729,19 +2387,20 @@ pub fn App() -> Element {
                                         }
                                     }
 
-                                    div { class: "space-y-2",
-                                        div { class: "flex items-center justify-between text-sm",
-                                            label { class: "font-semibold", "Inference CPU Threads" }
-                                            span { class: "font-mono text-indigo-400 font-semibold",
-                                                "{cur_settings.threads} threads"
+                                    div { class: "space-y-1.5",
+                                        div { class: "flex items-center justify-between text-xs",
+                                            label { class: "font-medium", "{s.threads_label}" }
+                                            span { class: "font-mono tabular-nums text-teal-400 font-medium",
+                                                "{cur_settings.threads} {s.threads_unit}"
                                             }
                                         }
                                         input {
+                                            dir: "ltr",
                                             r#type: "range",
                                             min: "1",
                                             max: "12",
                                             step: "1",
-                                            class: "w-full accent-indigo-500 cursor-pointer mt-2",
+                                            class: "w-full accent-teal-500 cursor-pointer mt-2",
                                             value: "{cur_settings.threads}",
                                             oninput: {
                                                 let mut apply = apply_settings.clone();
@@ -1757,16 +2416,14 @@ pub fn App() -> Element {
                                     }
                                 }
 
-                                label { class: "flex items-center justify-between rounded-xl border border-slate-800/60 p-3.5 cursor-pointer",
+                                label { class: "flex items-center justify-between rounded-lg border {divider_cls} p-3 cursor-pointer",
                                     div {
-                                        div { class: "text-sm font-semibold", "Low-CPU Power Saver Mode" }
-                                        div { class: "text-xs {muted_txt}",
-                                            "Spaces out mid-sentence re-decodes and uses greedy search until sentence end."
-                                        }
+                                        div { class: "text-xs font-medium", "{s.low_cpu_title}" }
+                                        div { class: "text-xs {muted_txt}", "{s.low_cpu_desc}" }
                                     }
                                     input {
                                         r#type: "checkbox",
-                                        class: "h-4 w-4 accent-indigo-500 cursor-pointer",
+                                        class: "h-4 w-4 accent-teal-500 cursor-pointer",
                                         checked: cur_settings.low_cpu,
                                         onchange: {
                                             let mut apply = apply_settings.clone();
@@ -1783,15 +2440,13 @@ pub fn App() -> Element {
                     },
 
                     NavTab::WritingAndTray => rsx! {
-                        div { class: card_cls,
-                            h2 { class: "text-lg font-bold mb-1", "Program Text Writing & System Tray" }
-                            p { class: "text-sm {muted_txt} mb-5",
-                                "Control how TinyASR types text into active applications and behaves when closed."
-                            }
+                        div { class: "{panel_cls}",
+                            h2 { class: "text-base font-semibold mb-0.5", "{s.writing_title}" }
+                            p { class: "text-xs {muted_txt} mb-5", "{s.writing_desc}" }
 
                             div { class: "space-y-4",
-                                div { class: "space-y-2",
-                                    label { class: "block text-sm font-semibold", "Dictation Typing Mode" }
+                                div { class: "space-y-1.5",
+                                    label { class: "block text-xs font-medium", "{s.typing_mode_label}" }
                                     CustomSelect {
                                         options: typing_mode_options,
                                         value: match cur_settings.typing_mode {
@@ -1799,6 +2454,9 @@ pub fn App() -> Element {
                                             TypingMode::LiveStreaming => "live".to_string(),
                                         },
                                         dark: dark,
+                                        is_rtl: is_rtl,
+                                        placeholder: s.select_placeholder.to_string(),
+                                        empty_label: s.no_options.to_string(),
                                         on_change: {
                                             let mut apply = apply_settings.clone();
                                             move |val: String| {
@@ -1814,8 +2472,8 @@ pub fn App() -> Element {
                                     }
                                 }
 
-                                div { class: "space-y-2",
-                                    label { class: "block text-sm font-semibold", "Text Injection Method" }
+                                div { class: "space-y-1.5",
+                                    label { class: "block text-xs font-medium", "{s.injection_label}" }
                                     CustomSelect {
                                         options: injection_options,
                                         value: match cur_settings.injection_method {
@@ -1824,6 +2482,9 @@ pub fn App() -> Element {
                                             InjectionMethod::ClipboardOnly => "clipboard".to_string(),
                                         },
                                         dark: dark,
+                                        is_rtl: is_rtl,
+                                        placeholder: s.select_placeholder.to_string(),
+                                        empty_label: s.no_options.to_string(),
                                         on_change: {
                                             let mut apply = apply_settings.clone();
                                             move |val: String| {
@@ -1840,18 +2501,19 @@ pub fn App() -> Element {
                                 }
 
                                 div { class: "space-y-1.5",
-                                    div { class: "flex items-center justify-between text-sm",
-                                        label { class: "font-semibold", "Inter-Keystroke Pacing Delay" }
-                                        span { class: "font-mono text-indigo-400 font-semibold",
+                                    div { class: "flex items-center justify-between text-xs",
+                                        label { class: "font-medium", "{s.delay_label}" }
+                                        span { dir: "ltr", class: "font-mono tabular-nums text-teal-400 font-medium",
                                             "{cur_settings.keystroke_delay_ms} ms"
                                         }
                                     }
                                     input {
+                                        dir: "ltr",
                                         r#type: "range",
                                         min: "2",
                                         max: "25",
                                         step: "1",
-                                        class: "w-full accent-indigo-500 cursor-pointer",
+                                        class: "w-full accent-teal-500 cursor-pointer",
                                         value: "{cur_settings.keystroke_delay_ms}",
                                         oninput: {
                                             let mut apply = apply_settings.clone();
@@ -1866,15 +2528,15 @@ pub fn App() -> Element {
                                     }
                                 }
 
-                                div { class: "grid grid-cols-1 md:grid-cols-2 gap-3 pt-1",
-                                    label { class: "flex items-center justify-between rounded-xl border border-slate-800/60 p-3.5 cursor-pointer",
+                                div { class: "grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1",
+                                    label { class: "flex items-center justify-between gap-3 rounded-lg border {divider_cls} p-3 cursor-pointer",
                                         div {
-                                            div { class: "text-sm font-semibold", "Close Window to System Tray" }
-                                            div { class: "text-xs {muted_txt}", "Keep TinyASR running in tray on [×] close" }
+                                            div { class: "text-xs font-medium", "{s.opt_close_tray_title}" }
+                                            div { class: "text-[11px] {muted_txt}", "{s.opt_close_tray_desc}" }
                                         }
                                         input {
                                             r#type: "checkbox",
-                                            class: "h-4 w-4 accent-indigo-500 cursor-pointer",
+                                            class: "h-4 w-4 accent-teal-500 cursor-pointer",
                                             checked: cur_settings.close_to_tray,
                                             onchange: {
                                                 let mut apply = apply_settings.clone();
@@ -1887,14 +2549,14 @@ pub fn App() -> Element {
                                         }
                                     }
 
-                                    label { class: "flex items-center justify-between rounded-xl border border-slate-800/60 p-3.5 cursor-pointer",
+                                    label { class: "flex items-center justify-between gap-3 rounded-lg border {divider_cls} p-3 cursor-pointer",
                                         div {
-                                            div { class: "text-sm font-semibold", "Hide Window When Starting Dictation" }
-                                            div { class: "text-xs {muted_txt}", "Focus returns immediately to your active app" }
+                                            div { class: "text-xs font-medium", "{s.opt_hide_start_title}" }
+                                            div { class: "text-[11px] {muted_txt}", "{s.opt_hide_start_desc}" }
                                         }
                                         input {
                                             r#type: "checkbox",
-                                            class: "h-4 w-4 accent-indigo-500 cursor-pointer",
+                                            class: "h-4 w-4 accent-teal-500 cursor-pointer",
                                             checked: cur_settings.hide_on_start_writing,
                                             onchange: {
                                                 let mut apply = apply_settings.clone();
@@ -1907,14 +2569,14 @@ pub fn App() -> Element {
                                         }
                                     }
 
-                                    label { class: "flex items-center justify-between rounded-xl border border-slate-800/60 p-3.5 cursor-pointer",
+                                    label { class: "flex items-center justify-between gap-3 rounded-lg border {divider_cls} p-3 cursor-pointer",
                                         div {
-                                            div { class: "text-sm font-semibold", "Append Space After Phrases" }
-                                            div { class: "text-xs {muted_txt}", "Separates consecutive sentences naturally" }
+                                            div { class: "text-xs font-medium", "{s.opt_trailing_space_title}" }
+                                            div { class: "text-[11px] {muted_txt}", "{s.opt_trailing_space_desc}" }
                                         }
                                         input {
                                             r#type: "checkbox",
-                                            class: "h-4 w-4 accent-indigo-500 cursor-pointer",
+                                            class: "h-4 w-4 accent-teal-500 cursor-pointer",
                                             checked: cur_settings.trailing_space,
                                             onchange: {
                                                 let mut apply = apply_settings.clone();
@@ -1927,14 +2589,14 @@ pub fn App() -> Element {
                                         }
                                     }
 
-                                    label { class: "flex items-center justify-between rounded-xl border border-slate-800/60 p-3.5 cursor-pointer",
+                                    label { class: "flex items-center justify-between gap-3 rounded-lg border {divider_cls} p-3 cursor-pointer",
                                         div {
-                                            div { class: "text-sm font-semibold", "Strip Trailing Period" }
-                                            div { class: "text-xs {muted_txt}", "Handy for short commands or search fields" }
+                                            div { class: "text-xs font-medium", "{s.opt_strip_period_title}" }
+                                            div { class: "text-[11px] {muted_txt}", "{s.opt_strip_period_desc}" }
                                         }
                                         input {
                                             r#type: "checkbox",
-                                            class: "h-4 w-4 accent-indigo-500 cursor-pointer",
+                                            class: "h-4 w-4 accent-teal-500 cursor-pointer",
                                             checked: cur_settings.strip_trailing_period,
                                             onchange: {
                                                 let mut apply = apply_settings.clone();
@@ -1947,14 +2609,14 @@ pub fn App() -> Element {
                                         }
                                     }
 
-                                    label { class: "flex items-center justify-between rounded-xl border border-slate-800/60 p-3.5 cursor-pointer",
+                                    label { class: "flex items-center justify-between gap-3 rounded-lg border {divider_cls} p-3 cursor-pointer",
                                         div {
-                                            div { class: "text-sm font-semibold", "Start Minimized in Tray" }
-                                            div { class: "text-xs {muted_txt}", "Launch silently into the system tray" }
+                                            div { class: "text-xs font-medium", "{s.opt_start_min_title}" }
+                                            div { class: "text-[11px] {muted_txt}", "{s.opt_start_min_desc}" }
                                         }
                                         input {
                                             r#type: "checkbox",
-                                            class: "h-4 w-4 accent-indigo-500 cursor-pointer",
+                                            class: "h-4 w-4 accent-teal-500 cursor-pointer",
                                             checked: cur_settings.start_minimized,
                                             onchange: {
                                                 let mut apply = apply_settings.clone();
@@ -1967,14 +2629,14 @@ pub fn App() -> Element {
                                         }
                                     }
 
-                                    label { class: "flex items-center justify-between rounded-xl border border-slate-800/60 p-3.5 cursor-pointer",
+                                    label { class: "flex items-center justify-between gap-3 rounded-lg border {divider_cls} p-3 cursor-pointer",
                                         div {
-                                            div { class: "text-sm font-semibold", "Enable Global Hotkey" }
-                                            div { class: "text-xs {muted_txt}", "Toggle writing anywhere with keyboard" }
+                                            div { class: "text-xs font-medium", "{s.opt_hotkey_title}" }
+                                            div { class: "text-[11px] {muted_txt}", "{s.opt_hotkey_desc}" }
                                         }
                                         input {
                                             r#type: "checkbox",
-                                            class: "h-4 w-4 accent-indigo-500 cursor-pointer",
+                                            class: "h-4 w-4 accent-teal-500 cursor-pointer",
                                             checked: cur_settings.global_hotkey_enabled,
                                             onchange: {
                                                 let mut apply = apply_settings.clone();
@@ -1989,12 +2651,15 @@ pub fn App() -> Element {
                                 }
 
                                 if cur_settings.global_hotkey_enabled {
-                                    div { class: "space-y-2 pt-2",
-                                        label { class: "block text-sm font-semibold", "Global Toggle Shortcut" }
+                                    div { class: "space-y-1.5 pt-1",
+                                        label { class: "block text-xs font-medium", "{s.hotkey_select_label}" }
                                         CustomSelect {
                                             options: hotkey_options,
                                             value: cur_settings.global_hotkey.clone(),
                                             dark: dark,
+                                            is_rtl: is_rtl,
+                                            placeholder: s.select_placeholder.to_string(),
+                                            empty_label: s.no_options.to_string(),
                                             on_change: {
                                                 let mut apply = apply_settings.clone();
                                                 move |val: String| {
@@ -2011,116 +2676,74 @@ pub fn App() -> Element {
                     },
 
                     NavTab::About => rsx! {
-                        // App Identity Card
-                        div { class: card_cls,
-                            div { class: "flex flex-wrap items-center gap-4 pb-5 border-b border-slate-800/50",
-                                div { class: "h-14 w-14 rounded-2xl bg-indigo-600 flex items-center justify-center text-2xl text-white font-bold shadow-lg shadow-indigo-600/30",
-                                    "🎙"
+                        div { class: "{panel_cls}",
+                            div { class: "flex flex-wrap items-center gap-3.5 pb-4 border-b {divider_cls}",
+                                div {
+                                    class: if dark {
+                                        "h-11 w-11 rounded-xl border border-zinc-700 bg-zinc-800 flex items-center justify-center text-teal-400"
+                                    } else {
+                                        "h-11 w-11 rounded-xl border border-zinc-200 bg-zinc-100 flex items-center justify-center text-teal-700"
+                                    },
+                                    IconMic { class: "w-5 h-5".to_string() }
                                 }
-                                div { class: "space-y-1",
+                                div { class: "space-y-0.5",
                                     div { class: "flex items-center gap-2.5",
-                                        h2 { class: "text-xl font-bold tracking-tight", "TinyASR Studio" }
-                                        span { class: "rounded-full bg-indigo-500/20 px-2.5 py-0.5 text-xs font-mono font-semibold text-indigo-400",
-                                            "v0.1.0 · Engine API v{tinyasr::version()}"
+                                        h2 { class: "text-base font-semibold tracking-tight", "{s.app_name}" }
+                                        span { dir: "ltr", class: "rounded bg-teal-500/15 px-2 py-0.5 text-[11px] font-mono text-teal-400",
+                                            "v0.1.0 · tinyasr v{tinyasr::version()}"
                                         }
                                     }
-                                    p { class: "text-sm {muted_txt}",
-                                        "On-device desktop voice-to-text & universal dictation powered by Rust and Tailwind CSS."
-                                    }
+                                    p { class: "text-xs {muted_txt}", "{s.about_tagline}" }
                                 }
                             }
 
-                            p { class: "mt-4 text-sm leading-relaxed {muted_txt}",
-                                "TinyASR Studio lets you dictate directly into any active desktop application with 100% offline privacy. "
-                                "Audio never leaves your computer — speech models are downloaded on demand and executed locally on your CPU with quantized SIMD inference."
-                            }
+                            p { class: "mt-4 text-xs leading-relaxed {muted_txt}", "{s.about_body}" }
                         }
 
-                        // GitHub Links Grid (Author + Upstream Core Engine)
                         div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
-                            // Author GitHub Card
-                            div { class: card_cls,
-                                div { class: "flex flex-col justify-between h-full gap-4",
-                                    div { class: "space-y-1.5",
-                                        div { class: "text-xs font-bold uppercase tracking-wider text-indigo-400",
-                                            "Application Author & Developer"
-                                        }
-                                        h3 { class: "text-lg font-bold", "Hr-ArshA" }
-                                        p { class: "text-sm {muted_txt}",
-                                            "Creator of TinyASR Studio GUI, system tray workflow, on-demand model downloader, and live program text injection."
-                                        }
-                                    }
-                                    div { class: "pt-2",
-                                        a {
-                                            href: "https://github.com/Hr-ArshA",
-                                            class: "inline-flex items-center justify-center gap-2 w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-sm font-bold text-white shadow-md cursor-pointer transition",
-                                            "GitHub · github.com/Hr-ArshA ↗"
-                                        }
-                                    }
+                            div { class: "{panel_cls} flex flex-col justify-between gap-4",
+                                div { class: "space-y-1",
+                                    div { class: "text-xs font-medium text-teal-500", "{s.author_role}" }
+                                    h3 { class: "text-base font-semibold", "Hr-ArshA" }
+                                    p { class: "text-xs leading-relaxed {muted_txt}", "{s.author_desc}" }
+                                }
+                                a {
+                                    href: "https://github.com/Hr-ArshA",
+                                    dir: "ltr",
+                                    class: "{btn_secondary} w-full",
+                                    "github.com/Hr-ArshA ↗"
                                 }
                             }
 
-                            // Core ASR Engine GitHub Card
-                            div { class: card_cls,
-                                div { class: "flex flex-col justify-between h-full gap-4",
-                                    div { class: "space-y-1.5",
-                                        div { class: "text-xs font-bold uppercase tracking-wider text-emerald-400",
-                                            "Core ASR Engine & Models"
-                                        }
-                                        h3 { class: "text-lg font-bold", "dkaraush / tinyasr" }
-                                        p { class: "text-sm {muted_txt}",
-                                            "Zero-dependency Rust Zipformer2 RNN-T/TDT speech recognition library, Silero VAD integration, and quantized multilingual .tzf models."
-                                        }
-                                    }
-                                    div { class: "pt-2",
-                                        a {
-                                            href: "https://github.com/dkaraush/tinyasr",
-                                            class: if dark {
-                                                "inline-flex items-center justify-center gap-2 w-full rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 px-4 py-2.5 text-sm font-bold text-slate-100 cursor-pointer transition"
-                                            } else {
-                                                "inline-flex items-center justify-center gap-2 w-full rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 px-4 py-2.5 text-sm font-bold text-slate-900 cursor-pointer transition"
-                                            },
-                                            "Upstream Engine · github.com/dkaraush/tinyasr ↗"
-                                        }
-                                    }
+                            div { class: "{panel_cls} flex flex-col justify-between gap-4",
+                                div { class: "space-y-1",
+                                    div { class: "text-xs font-medium text-teal-500", "{s.engine_role}" }
+                                    h3 { class: "text-base font-semibold", "dkaraush / tinyasr" }
+                                    p { class: "text-xs leading-relaxed {muted_txt}", "{s.engine_desc}" }
+                                }
+                                a {
+                                    href: "https://github.com/dkaraush/tinyasr",
+                                    dir: "ltr",
+                                    class: "{btn_secondary} w-full",
+                                    "github.com/dkaraush/tinyasr ↗"
                                 }
                             }
                         }
 
-                        // Technology & License Card
-                        div { class: card_cls,
-                            h3 { class: "text-sm font-bold uppercase tracking-wider {muted_txt} mb-3",
-                                "Technology Stack & License"
-                            }
-                            div { class: "grid grid-cols-1 md:grid-cols-2 gap-3 text-sm",
-                                div {
-                                    class: if dark {
-                                        "rounded-xl border border-slate-800 bg-slate-950/60 p-3.5"
-                                    } else {
-                                        "rounded-xl border border-slate-200 bg-slate-50 p-3.5"
-                                    },
-                                    div { class: "font-semibold", "GUI & Styling" }
-                                    div { class: "text-xs {muted_txt} mt-0.5", "Rust · Dioxus Desktop 0.7 · Pure-Rust Tailwind CSS (encre-css)" }
+                        div { class: "{panel_cls}",
+                            h3 { class: "text-xs font-medium {muted_txt} mb-3", "{s.stack_title}" }
+                            div { class: "grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs",
+                                div { class: "rounded-lg border {divider_cls} p-3",
+                                    div { class: "font-medium", "{s.stack_gui_title}" }
+                                    div { class: "{muted_txt} mt-0.5", "{s.stack_gui_desc}" }
                                 }
-                                div {
-                                    class: if dark {
-                                        "rounded-xl border border-slate-800 bg-slate-950/60 p-3.5"
-                                    } else {
-                                        "rounded-xl border border-slate-200 bg-slate-50 p-3.5"
-                                    },
-                                    div { class: "font-semibold", "Audio & Input" }
-                                    div { class: "text-xs {muted_txt} mt-0.5", "cpal 16 kHz Resampler · X11 XTest Unicode Keysyms · Clipboard Paste" }
+                                div { class: "rounded-lg border {divider_cls} p-3",
+                                    div { class: "font-medium", "{s.stack_audio_title}" }
+                                    div { class: "{muted_txt} mt-0.5", "{s.stack_audio_desc}" }
                                 }
-                                div {
-                                    class: if dark {
-                                        "rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 md:col-span-2"
-                                    } else {
-                                        "rounded-xl border border-slate-200 bg-slate-50 p-3.5 md:col-span-2"
-                                    },
-                                    div { class: "font-semibold", "Open-Source License" }
-                                    div { class: "text-xs {muted_txt} mt-0.5",
-                                        "Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later)."
-                                    }
+                                div { class: "rounded-lg border {divider_cls} p-3 md:col-span-2",
+                                    div { class: "font-medium", "{s.stack_license_title}" }
+                                    div { class: "{muted_txt} mt-0.5", "{s.stack_license_desc}" }
                                 }
                             }
                         }

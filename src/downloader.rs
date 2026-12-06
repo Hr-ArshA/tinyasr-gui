@@ -1,3 +1,4 @@
+use crate::i18n::UiLanguage;
 use crate::settings::{DEFAULT_REPO_URL, vad_exists_in};
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
@@ -64,7 +65,6 @@ pub fn candidate_model_urls(repo_url: &str, filename: &str) -> Vec<String> {
         }
     }
 
-    // Custom raw/mirror base URL
     if base.ends_with("/models") {
         urls.push(format!("{base}/{filename}"));
     } else {
@@ -74,6 +74,45 @@ pub fn candidate_model_urls(repo_url: &str, filename: &str) -> Vec<String> {
     urls
 }
 
+/// Downloads only `silero_vad.onnx.gz` into `models_dir` (for users bringing their own local `.tzf`/`.tzf.gz`).
+pub async fn download_vad_only(
+    repo_url: &str,
+    models_dir: &Path,
+    ui_lang: UiLanguage,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(DownloadProgress),
+) -> Result<()> {
+    tokio::fs::create_dir_all(models_dir)
+        .await
+        .with_context(|| format!("Failed creating '{}'", models_dir.display()))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("tinyasr-gui/0.1")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .context("Failed building HTTPS client")?;
+
+    let vad_file = "silero_vad.onnx.gz";
+    let vad_dest = models_dir.join(vad_file);
+    let stage = match ui_lang {
+        UiLanguage::En => "Downloading Silero VAD (silero_vad.onnx.gz)…",
+        UiLanguage::Fa => "در حال دانلود Silero VAD (silero_vad.onnx.gz)…",
+    };
+
+    download_single_asset(
+        &client,
+        repo_url,
+        vad_file,
+        &vad_dest,
+        Some(1_950_000),
+        vad_file,
+        stage,
+        &cancel_flag,
+        &mut on_progress,
+    )
+    .await
+}
+
 /// Downloads `silero_vad.onnx.gz` (if not yet present) and `<model_file>.gz` from the repository
 /// into `models_dir`, streaming byte-by-byte progress updates and supporting instant cancellation.
 pub async fn download_model_bundle(
@@ -81,6 +120,7 @@ pub async fn download_model_bundle(
     models_dir: &Path,
     model_file: &str,
     fallback_mb: f32,
+    ui_lang: UiLanguage,
     cancel_flag: Arc<AtomicBool>,
     mut on_progress: impl FnMut(DownloadProgress),
 ) -> Result<()> {
@@ -98,6 +138,10 @@ pub async fn download_model_bundle(
     if need_vad {
         let vad_file = "silero_vad.onnx.gz";
         let vad_dest = models_dir.join(vad_file);
+        let vad_stage = match ui_lang {
+            UiLanguage::En => "Step 1/2 · Downloading Silero VAD (silero_vad.onnx.gz)…",
+            UiLanguage::Fa => "مرحله ۱ از ۲ · دانلود Silero VAD…",
+        };
         download_single_asset(
             &client,
             repo_url,
@@ -105,7 +149,7 @@ pub async fn download_model_bundle(
             &vad_dest,
             Some(1_950_000),
             model_file,
-            "Step 1/2 · Downloading Silero VAD (silero_vad.onnx.gz)…",
+            vad_stage,
             &cancel_flag,
             &mut on_progress,
         )
@@ -123,10 +167,11 @@ pub async fn download_model_bundle(
     } else {
         None
     };
-    let stage = if need_vad {
-        format!("Step 2/2 · Downloading {gz_name}…")
-    } else {
-        format!("Downloading {gz_name}…")
+    let stage = match (need_vad, ui_lang) {
+        (true, UiLanguage::En) => format!("Step 2/2 · Downloading {gz_name}…"),
+        (true, UiLanguage::Fa) => format!("مرحله ۲ از ۲ · دانلود {gz_name}…"),
+        (false, UiLanguage::En) => format!("Downloading {gz_name}…"),
+        (false, UiLanguage::Fa) => format!("در حال دانلود {gz_name}…"),
     };
 
     download_single_asset(
@@ -249,9 +294,7 @@ async fn try_stream_to_file(
             }
         }
 
-        file.write_all(&chunk)
-            .await
-            .context("Disk write failed")?;
+        file.write_all(&chunk).await.context("Disk write failed")?;
         downloaded += chunk.len() as u64;
 
         if last_emit.elapsed().as_millis() >= 65 {
@@ -308,8 +351,9 @@ mod tests {
             urls[0],
             "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/en-fa.tzf.gz"
         );
-        assert!(urls
-            .iter()
-            .any(|u| u == "https://dkaraush.github.io/tinyasr/models/en-fa.tzf.gz"));
+        assert!(
+            urls.iter()
+                .any(|u| u == "https://dkaraush.github.io/tinyasr/models/en-fa.tzf.gz")
+        );
     }
 }

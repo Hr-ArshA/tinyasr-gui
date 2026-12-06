@@ -1,4 +1,7 @@
 /target/
+/tinyasr/
+/tinyasr-main.zip
+/.cargo/
 **/*.rs.bk
 *.swp
 *.swo

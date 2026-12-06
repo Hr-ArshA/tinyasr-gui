@@ -35,7 +35,10 @@ pub fn list_microphones() -> Vec<MicDeviceInfo> {
             }
             let name = dev_name(&dev);
             // Skip noisy ALSA null/oss pseudo-devices when real devices exist
-            if matches!(name.as_str(), "null" | "lavrate" | "samplerate" | "speexrate" | "upmix" | "vdownmix") {
+            if matches!(
+                name.as_str(),
+                "null" | "lavrate" | "samplerate" | "speexrate" | "upmix" | "vdownmix"
+            ) {
                 continue;
             }
             let is_default = default_name.as_deref() == Some(name.as_str());
@@ -55,7 +58,11 @@ pub fn list_microphones() -> Vec<MicDeviceInfo> {
     }
 
     // Sort so default input appears near the top
-    list.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.label.cmp(&b.label)));
+    list.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.label.cmp(&b.label))
+    });
     list
 }
 
