@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version label for artifacts (e.g. 0.1.0)"
+        description: "Version label for artifacts (e.g. 0.2.0)"
         required: false
-        default: "0.1.0"
+        default: "0.2.0"
 
 permissions:
   contents: write
@@ -59,7 +59,7 @@ jobs:
           elif [[ -n "${{ inputs.version }}" ]]; then
             VER="${{ inputs.version }}"
           else
-            VER="0.1.0"
+            VER="0.2.0"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 

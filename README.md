@@ -16,7 +16,29 @@
 - **Write in Active Applications**:
   - Direct layout-independent Unicode typing (X11 `XTest`, Wayland `wtype` fallback, Win32 `SendInput`) or instant clipboard paste (`Ctrl+V` / `Ctrl+Shift+V` in terminals, `Cmd+V` on macOS) with clipboard restoration.
   - Supports both **Finalized Phrases** (committed at pauses) and **Live Streaming** (incremental words refined via `BackSpace` diffing).
-- **System Tray & Global Shortcut**: Keep TinyASR running quietly in the tray, switch microphones or models from the tray menu, and toggle dictation anywhere via keyboard shortcut (`Ctrl+Shift+Space`).
+- **System Tray & Global Shortcut**: Keep TinyASR running quietly in the tray, switch microphones or models from the tray menu, and toggle dictation anywhere via keyboard shortcut (`Ctrl+Shift+Space` on X11/Windows/macOS, or compositor-bound `tinyasr-gui --toggle` on Wayland).
+
+---
+
+## Wayland Global Shortcut & CLI Control
+
+On Wayland, compositors block X11 global key grabs (`XGrabKey`) inside Wayland-native windows by design. TinyASR Studio runs a per-user single-instance IPC socket (`$XDG_RUNTIME_DIR/tinyasr-gui.sock`, mode `0600`; named pipe on Windows) so you can bind `tinyasr-gui --toggle` directly in your compositor or desktop shortcut settings:
+
+- **niri** (`~/.config/niri/config.kdl`):
+  ```kdl
+  F9 { spawn "tinyasr-gui" "--toggle"; }
+  ```
+- **Hyprland** (`~/.config/hypr/hyprland.conf`):
+  ```ini
+  bind = , F9, exec, tinyasr-gui --toggle
+  ```
+- **Sway** (`~/.config/sway/config`):
+  ```ini
+  bindsym F9 exec tinyasr-gui --toggle
+  ```
+- **GNOME / KDE Plasma**: Add a custom keyboard shortcut running `tinyasr-gui --toggle`.
+
+Available CLI commands: `tinyasr-gui --toggle` (`-t`), `--start`, `--stop`, `--status` (for status bars such as Waybar), `--show`, `--quit`, `--help`, and `--version`.
 
 ---
 

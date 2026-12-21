@@ -3,6 +3,7 @@ use crate::downloader::{DownloadProgress, download_model_bundle, download_vad_on
 use crate::engine::{EngineCommand, EngineHandle, EngineSnapshot, EngineStatus, SessionMode};
 use crate::i18n::{UiLanguage, language_display_name_i18n, tr};
 use crate::icon::generate_rgba_icon;
+use crate::ipc::{IpcServerHandle, IpcUiEvent, is_wayland_session};
 use crate::settings::{
     AppSettings, DEFAULT_REPO_URL, InjectionMethod, ModelCatalogItem, TypingMode,
     delete_model_from_disk, discover_models_for_settings, first_installed_model,
@@ -20,9 +21,10 @@ use dioxus::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -636,13 +638,22 @@ fn parse_preset_hotkey(hotkey: &str) -> (ModifiersState, KeyCode) {
 }
 
 #[component]
-fn GlobalHotkeyBinding(hotkey: String) -> Element {
+fn GlobalHotkeyBinding(hotkey: String, mut hotkey_error: Signal<Option<String>>) -> Element {
     let ctx = use_context::<AppProps>();
     let eng = ctx.engine.clone();
     let combo = parse_preset_hotkey(&hotkey);
-    let _ = use_global_shortcut(combo, move |st| {
+    let reg_result = use_global_shortcut(combo, move |st| {
         if st == HotKeyState::Pressed {
             eng.send(EngineCommand::ToggleWriteExternal);
+        }
+    });
+    let err_msg = match reg_result {
+        Ok(_) => None,
+        Err(err) => Some(format!("{err:?}")),
+    };
+    use_effect(move || {
+        if *hotkey_error.peek() != err_msg {
+            hotkey_error.set(err_msg.clone());
         }
     });
     rsx! {}
@@ -651,7 +662,10 @@ fn GlobalHotkeyBinding(hotkey: String) -> Element {
 #[derive(Clone)]
 pub struct AppProps {
     pub initial_settings: AppSettings,
+    pub live_settings: Arc<RwLock<AppSettings>>,
     pub engine: EngineHandle,
+    pub ipc_ui_rx: Arc<Mutex<Option<UnboundedReceiver<IpcUiEvent>>>>,
+    pub ipc_server: Option<Arc<IpcServerHandle>>,
 }
 
 #[component]
@@ -670,6 +684,8 @@ pub fn App() -> Element {
     let mut manual_local_path = use_signal(String::new);
     let mut toast_msg = use_signal(|| Option::<String>::None);
     let mut error_banner = use_signal(|| Option::<String>::None);
+    let hotkey_reg_error = use_signal(|| Option::<String>::None);
+    let is_wayland = is_wayland_session();
 
     let mut dl_progress = use_signal(|| Option::<DownloadProgress>::None);
     let mut dl_cancel = use_signal(|| Option::<Arc<AtomicBool>>::None);
@@ -728,6 +744,8 @@ pub fn App() -> Element {
         let tray_cell = Rc::clone(&tray_state);
         let eng_menu = engine.clone();
         let rebuild = rebuild_tray.clone();
+        let srv_menu = ctx.ipc_server.clone();
+        let live_menu = Arc::clone(&ctx.live_settings);
         Rc::new(RefCell::new(move |clicked_id: &MenuId| {
             enum Action {
                 None,
@@ -786,6 +804,9 @@ pub fn App() -> Element {
                 Action::Quit => {
                     let _ = settings.read().save();
                     eng_menu.send(EngineCommand::Shutdown);
+                    if let Some(srv) = srv_menu.as_ref() {
+                        srv.cleanup();
+                    }
                     if let Ok(mut borrow) = tray_cell.try_borrow_mut() {
                         let _ = borrow.take();
                     }
@@ -798,6 +819,9 @@ pub fn App() -> Element {
                     let mut next = settings.read().clone();
                     next.selected_mic = mic_choice;
                     let _ = next.save();
+                    if let Ok(mut live) = live_menu.write() {
+                        *live = next.clone();
+                    }
                     eng_menu.send(EngineCommand::UpdateSettings(Box::new(next.clone())));
                     let cur_mics = mics.read().clone();
                     let cur_models = models.read().clone();
@@ -810,6 +834,9 @@ pub fn App() -> Element {
                     next.model_file = model_file;
                     next.language = "auto".to_string();
                     let _ = next.save();
+                    if let Ok(mut live) = live_menu.write() {
+                        *live = next.clone();
+                    }
                     eng_menu.send(EngineCommand::UpdateSettings(Box::new(next.clone())));
                     let cur_mics = mics.read().clone();
                     let cur_models = models.read().clone();
@@ -834,6 +861,59 @@ pub fn App() -> Element {
         use_tray_menu_event_handler(move |event| {
             if let Ok(mut f) = d2.try_borrow_mut() {
                 (f)(&event.id);
+            }
+        });
+    }
+
+    // Listen for single-instance CLI / IPC events (`--toggle`, `--show`, `--quit`, etc.)
+    {
+        let rx_slot = Arc::clone(&ctx.ipc_ui_rx);
+        let eng_ipc = engine.clone();
+        let tray_ipc = Rc::clone(&tray_state);
+        let srv_ipc = ctx.ipc_server.clone();
+        use_future(move || {
+            let rx_slot = Arc::clone(&rx_slot);
+            let eng = eng_ipc.clone();
+            let tray = Rc::clone(&tray_ipc);
+            let srv = srv_ipc.clone();
+            async move {
+                let maybe_rx = rx_slot.lock().ok().and_then(|mut g| g.take());
+                let Some(mut rx) = maybe_rx else {
+                    return;
+                };
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        IpcUiEvent::ShowWindow => {
+                            restore_main_window();
+                        }
+                        IpcUiEvent::HideWindowIfVisible => {
+                            let w = window();
+                            if w.window.is_visible() {
+                                w.set_visible(false);
+                            }
+                        }
+                        IpcUiEvent::PromptNeedModel => {
+                            let lang = settings.read().ui_lang;
+                            active_tab.set(NavTab::Recognition);
+                            toast_msg.set(Some(tr(lang).toast_need_model.to_string()));
+                            restore_main_window();
+                        }
+                        IpcUiEvent::Quit => {
+                            let _ = settings.read().save();
+                            eng.send(EngineCommand::Shutdown);
+                            if let Some(s) = srv.as_ref() {
+                                s.cleanup();
+                            }
+                            if let Ok(mut borrow) = tray.try_borrow_mut() {
+                                let _ = borrow.take();
+                            }
+                            let w = window();
+                            w.set_close_behavior(WindowCloseBehaviour::WindowCloses);
+                            w.close();
+                            std::process::exit(0);
+                        }
+                    }
+                }
             }
         });
     }
@@ -934,6 +1014,7 @@ pub fn App() -> Element {
     let apply_settings = {
         let eng = engine.clone();
         let rebuild = rebuild_tray.clone();
+        let live_cfg = Arc::clone(&ctx.live_settings);
         move |next: AppSettings| {
             window().set_close_behavior(if next.close_to_tray {
                 WindowCloseBehaviour::WindowHides
@@ -941,6 +1022,9 @@ pub fn App() -> Element {
                 WindowCloseBehaviour::WindowCloses
             });
             let _ = next.save();
+            if let Ok(mut live) = live_cfg.write() {
+                *live = next.clone();
+            }
             let refreshed_models = discover_models_for_settings(&next);
             let cur_mics = mics.read().clone();
             let writing = snap.read().status.is_writing_external();
@@ -1304,10 +1388,14 @@ pub fn App() -> Element {
     ];
 
     rsx! {
-        if cur_settings.global_hotkey_enabled && !cur_settings.global_hotkey.trim().is_empty() {
+        if !is_wayland
+            && cur_settings.global_hotkey_enabled
+            && !cur_settings.global_hotkey.trim().is_empty()
+        {
             GlobalHotkeyBinding {
                 key: "{cur_settings.global_hotkey}",
                 hotkey: cur_settings.global_hotkey.clone(),
+                hotkey_error: hotkey_reg_error,
             }
         }
         div {
@@ -1456,7 +1544,12 @@ pub fn App() -> Element {
                                 "{s.model_prefix} {cur_settings.active_model_display_name()}"
                             }
                         }
-                        if cur_settings.global_hotkey_enabled {
+                        if is_wayland {
+                            div { class: "text-[11px] truncate {subtle_txt}",
+                                "{s.sidebar_cli_prefix} "
+                                span { dir: "ltr", class: "font-mono", "tinyasr-gui --toggle" }
+                            }
+                        } else if cur_settings.global_hotkey_enabled {
                             div { class: "text-[11px] truncate {subtle_txt}",
                                 "{s.hotkey_prefix} "
                                 span { dir: "ltr", class: "font-mono", "{cur_settings.global_hotkey}" }
@@ -2650,7 +2743,43 @@ pub fn App() -> Element {
                                     }
                                 }
 
-                                if cur_settings.global_hotkey_enabled {
+                                if is_wayland {
+                                    div {
+                                        class: if dark {
+                                            "rounded-lg border border-amber-500/35 bg-amber-500/5 p-3.5 space-y-2.5"
+                                        } else {
+                                            "rounded-lg border border-amber-300 bg-amber-50/70 p-3.5 space-y-2.5"
+                                        },
+                                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                                            div { class: "text-xs font-medium text-amber-400", "{s.wayland_hotkey_title}" }
+                                            button {
+                                                r#type: "button",
+                                                class: "{btn_secondary}",
+                                                onclick: move |_| {
+                                                    if let Ok(mut cb) = arboard::Clipboard::new()
+                                                        && cb.set_text("tinyasr-gui --toggle").is_ok()
+                                                    {
+                                                        let l = settings.read().ui_lang;
+                                                        toast_msg.set(Some(tr(l).toast_cmd_copied.to_string()));
+                                                    }
+                                                },
+                                                "{s.wayland_copy_cmd}"
+                                            }
+                                        }
+                                        p { class: "text-xs leading-relaxed {muted_txt}", "{s.wayland_hotkey_desc}" }
+                                        div {
+                                            dir: "ltr",
+                                            class: if dark {
+                                                "rounded-md border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-300 space-y-1 select-text"
+                                            } else {
+                                                "rounded-md border border-zinc-200 bg-white p-2.5 font-mono text-[11px] text-zinc-700 space-y-1 select-text"
+                                            },
+                                            div { "niri:     F9 {{ spawn \"tinyasr-gui\" \"--toggle\"; }}" }
+                                            div { "Hyprland: bind = , F9, exec, tinyasr-gui --toggle" }
+                                            div { "Sway:     bindsym F9 exec tinyasr-gui --toggle" }
+                                        }
+                                    }
+                                } else if cur_settings.global_hotkey_enabled {
                                     div { class: "space-y-1.5 pt-1",
                                         label { class: "block text-xs font-medium", "{s.hotkey_select_label}" }
                                         CustomSelect {
@@ -2668,6 +2797,11 @@ pub fn App() -> Element {
                                                     apply(next);
                                                 }
                                             },
+                                        }
+                                        if let Some(hk_err) = hotkey_reg_error() {
+                                            div { class: "rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400 select-text",
+                                                "{s.hotkey_error_prefix} {hk_err}"
+                                            }
                                         }
                                     }
                                 }
@@ -2690,7 +2824,7 @@ pub fn App() -> Element {
                                     div { class: "flex items-center gap-2.5",
                                         h2 { class: "text-base font-semibold tracking-tight", "{s.app_name}" }
                                         span { dir: "ltr", class: "rounded bg-teal-500/15 px-2 py-0.5 text-[11px] font-mono text-teal-400",
-                                            "v0.1.0 · tinyasr v{tinyasr::version()}"
+                                            "v{env!(\"CARGO_PKG_VERSION\")} · tinyasr v{tinyasr::version()}"
                                         }
                                     }
                                     p { class: "text-xs {muted_txt}", "{s.about_tagline}" }

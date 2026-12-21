@@ -189,6 +189,11 @@ pub struct Strings {
     pub opt_hotkey_title: &'static str,
     pub opt_hotkey_desc: &'static str,
     pub hotkey_select_label: &'static str,
+    pub wayland_hotkey_title: &'static str,
+    pub wayland_hotkey_desc: &'static str,
+    pub wayland_copy_cmd: &'static str,
+    pub hotkey_error_prefix: &'static str,
+    pub sidebar_cli_prefix: &'static str,
 
     // About Tab
     pub about_tagline: &'static str,
@@ -211,6 +216,7 @@ pub struct Strings {
     pub toast_copied: &'static str,
     pub toast_mics_refreshed: &'static str,
     pub toast_vad_ready: &'static str,
+    pub toast_cmd_copied: &'static str,
 }
 
 pub const EN_STRINGS: Strings = Strings {
@@ -369,6 +375,11 @@ pub const EN_STRINGS: Strings = Strings {
     opt_hotkey_title: "Global keyboard shortcut",
     opt_hotkey_desc: "Toggle dictation from any application",
     hotkey_select_label: "Toggle shortcut",
+    wayland_hotkey_title: "Wayland session detected — bind via compositor",
+    wayland_hotkey_desc: "Wayland blocks X11 global key grabs inside native Wayland windows. Bind the CLI toggle command in your compositor or desktop shortcuts instead:",
+    wayland_copy_cmd: "Copy command",
+    hotkey_error_prefix: "Shortcut registration failed:",
+    sidebar_cli_prefix: "Toggle CLI:",
 
     about_tagline: "Offline desktop voice-to-text and universal dictation written in Rust.",
     about_body: "All audio processing and neural speech recognition run locally on your CPU. No voice data is sent over the network; models are either loaded from local .tzf / .tzf.gz files or downloaded directly on demand.",
@@ -389,6 +400,7 @@ pub const EN_STRINGS: Strings = Strings {
     toast_copied: "Transcript copied to clipboard.",
     toast_mics_refreshed: "Audio input list updated.",
     toast_vad_ready: "Silero VAD is ready.",
+    toast_cmd_copied: "Copied `tinyasr-gui --toggle` to clipboard.",
 };
 
 pub const FA_STRINGS: Strings = Strings {
@@ -547,6 +559,11 @@ pub const FA_STRINGS: Strings = Strings {
     opt_hotkey_title: "کلید میان‌بر سراسری",
     opt_hotkey_desc: "شروع و توقف تایپ صوتی در هر برنامه با صفحه‌کلید",
     hotkey_select_label: "ترکیب کلید میان‌بر",
+    wayland_hotkey_title: "نشست Wayland شناسایی شد — میان‌بر را در کمپوزیتور تنظیم کنید",
+    wayland_hotkey_desc: "در Wayland به دلایل امنیتی، دریافت سراسری کلیدها از طریق X11 در پنجره‌های بومی Wayland کار نمی‌کند. به‌جای آن دستور زیر را به یک کلید در تنظیمات کمپوزیتور یا دسکتاپ خود متصل کنید:",
+    wayland_copy_cmd: "کپی دستور",
+    hotkey_error_prefix: "خطا در ثبت کلید میان‌بر:",
+    sidebar_cli_prefix: "دستور میان‌بر:",
 
     about_tagline: "نرم‌افزار دسکتاپ تبدیل گفتار به نوشتار و تایپ صوتی آفلاین، نوشته‌شده با Rust.",
     about_body: "تمامی مراحل پردازش صدا و تشخیص گفتار به‌طور کامل روی پردازنده دستگاه شما انجام می‌شود. هیچ داده‌ای به اینترنت ارسال نمی‌گردد و می‌توانید از مدل‌های محلی (.tzf / .tzf.gz) یا مدل‌های مخزن استفاده کنید.",
@@ -567,6 +584,7 @@ pub const FA_STRINGS: Strings = Strings {
     toast_copied: "متن در کلیپ‌بورد کپی شد.",
     toast_mics_refreshed: "لیست میکروفون‌ها به‌روزرسانی شد.",
     toast_vad_ready: "مدل Silero VAD آماده استفاده است.",
+    toast_cmd_copied: "دستور `tinyasr-gui --toggle` در کلیپ‌بورد کپی شد.",
 };
 
 pub fn tr(lang: UiLanguage) -> &'static Strings {

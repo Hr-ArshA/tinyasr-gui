@@ -8,17 +8,20 @@ mod downloader;
 mod engine;
 mod i18n;
 mod icon;
+mod ipc;
 mod settings;
 mod typer;
 mod ui;
 
 use crate::engine::EngineHandle;
 use crate::icon::generate_rgba_icon;
+use crate::ipc::{CliAction, IpcRequest, IpcServerHandle, cli_help_text, parse_cli_args};
 use crate::settings::AppSettings;
 use crate::ui::AppProps;
 use dioxus::LaunchBuilder;
 use dioxus::desktop::tao::window::Icon as WindowIcon;
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
+use std::sync::{Arc, Mutex, RwLock};
 
 fn build_tailwind_head() -> String {
     let sources = [include_str!("ui.rs"), include_str!("main.rs")];
@@ -75,10 +78,59 @@ fn configure_linux_webkit_env() {
 }
 
 fn main() {
+    // Handle compositor-bindable CLI flags immediately before touching GTK/WebKit or ASR models
+    match parse_cli_args(std::env::args()) {
+        Ok(CliAction::Help) => {
+            print!("{}", cli_help_text());
+            return;
+        }
+        Ok(CliAction::Version) => {
+            println!(
+                "tinyasr-gui {} (tinyasr engine v{})",
+                env!("CARGO_PKG_VERSION"),
+                tinyasr::version()
+            );
+            return;
+        }
+        Ok(CliAction::Send(req)) => match ipc::send_request(req) {
+            Ok(reply) => {
+                if !reply.is_empty() {
+                    println!("{reply}");
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("tinyasr-gui: {err}");
+                std::process::exit(1);
+            }
+        },
+        Ok(CliAction::RunGui) => {
+            // Single-instance check: if an instance is already listening, focus it and exit cleanly
+            if ipc::send_request(IpcRequest::ShowWindow).is_ok() {
+                return;
+            }
+        }
+        Err(err) => {
+            eprintln!("tinyasr-gui: {err}");
+            std::process::exit(2);
+        }
+    }
+
     configure_linux_webkit_env();
 
     let initial_settings = AppSettings::load();
+    let live_settings = Arc::new(RwLock::new(initial_settings.clone()));
     let engine = EngineHandle::spawn(initial_settings.clone());
+
+    let (ipc_ui_tx, ipc_ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    let ipc_server =
+        match IpcServerHandle::start(engine.clone(), Arc::clone(&live_settings), ipc_ui_tx) {
+            Ok(handle) => Some(Arc::new(handle)),
+            Err(err) => {
+                eprintln!("[tinyasr-gui] IPC listener warning: {err}");
+                None
+            }
+        };
 
     let win_rgba = generate_rgba_icon(64, false);
     let win_icon = WindowIcon::from_rgba(win_rgba, 64, 64).ok();
@@ -114,7 +166,10 @@ fn main() {
         .with_cfg(desktop_cfg)
         .with_context(AppProps {
             initial_settings,
+            live_settings,
             engine,
+            ipc_ui_rx: Arc::new(Mutex::new(Some(ipc_ui_rx))),
+            ipc_server,
         })
         .launch(ui::App);
 }
