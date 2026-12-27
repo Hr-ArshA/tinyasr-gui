@@ -400,28 +400,35 @@ fn run_active_session(
         Some(pcm_tx),
     )?;
 
-    let lang_owned: Vec<String> =
-        if settings.language.eq_ignore_ascii_case("auto") || settings.language.trim().is_empty() {
-            Vec::new()
-        } else {
-            settings
-                .language
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-    let lang_refs: Vec<&str> = lang_owned.iter().map(String::as_str).collect();
+    let model_langs = models.langs();
+    let requested = settings
+        .language
+        .split(',')
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let session_lang = match requested {
+        Some(code)
+            if model_langs.iter().any(|m| {
+                m.eq_ignore_ascii_case(code)
+                    || m.split(['-', '_'])
+                        .next()
+                        .is_some_and(|base| base.eq_ignore_ascii_case(code))
+            }) =>
+        {
+            code.to_string()
+        }
+        _ => model_langs.first().copied().unwrap_or("en").to_string(),
+    };
 
     let opts = tinyasr::Options {
-        start_lang: lang_owned.first().cloned().unwrap_or_default(),
         clock: None,
         decode_rtf: 0.1,
         beam: settings.beam_size.max(1),
         low_cpu: settings.low_cpu,
     };
 
-    let mut session = tinyasr::Session::new(models, &lang_refs, opts);
+    let mut session = tinyasr::Session::new(models, &session_lang, opts)
+        .map_err(|e| anyhow!("tinyasr::Session::new failed: {e}"))?;
     injector.reset_session();
 
     if let Ok(mut s) = snapshot.write() {
@@ -710,11 +717,6 @@ fn handle_asr_events(
                         lang: current_lang.to_string(),
                         timestamp_label: stamp,
                     }];
-                }
-            }
-            tinyasr::Event::Language(lang) => {
-                if let Ok(mut s) = snapshot.write() {
-                    s.active_lang = lang.clone();
                 }
             }
             tinyasr::Event::Eou { p, .. } => {

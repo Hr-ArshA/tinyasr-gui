@@ -13,7 +13,7 @@ name = "tinyasr-gui"
 path = "src/main.rs"
 
 [dependencies]
-tinyasr = { git = "https://github.com/dkaraush/tinyasr", branch = "main" }
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "39021c53" }
 
 dioxus = { version = "0.7", features = ["desktop"] }
 encre-css = ">=0.14"
