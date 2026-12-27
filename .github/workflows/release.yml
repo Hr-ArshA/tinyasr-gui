@@ -27,28 +27,26 @@ jobs:
         include:
           - label: linux-x86_64
             os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             deb_arch: amd64
           - label: linux-aarch64
             os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             deb_arch: arm64
           - label: windows-x86_64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             deb_arch: ""
-          - label: macos-aarch64
+          # Build both Apple Silicon and Intel on a single macOS runner to avoid
+          # hitting GitHub's macOS arm64 concurrent runner capacity limits.
+          - label: macos
             os: macos-latest
-            target: aarch64-apple-darwin
-            deb_arch: ""
-          - label: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             deb_arch: ""
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Determine release version
         id: meta
@@ -79,15 +77,22 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo registry & target build
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.label }}-${{ matrix.target }}
+          key: ${{ matrix.label }}-${{ matrix.targets }}
 
       - name: Build optimized release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra TARGET_LIST <<< "${{ matrix.targets }}"
+          for target in "${TARGET_LIST[@]}"; do
+            echo "==> Building for ${target}"
+            cargo build --release --target "${target}"
+          done
 
       - name: Package Linux (.tar.gz & .deb)
         if: runner.os == 'Linux'
@@ -96,7 +101,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           VER="${{ steps.meta.outputs.version }}"
-          BIN="target/${{ matrix.target }}/release/tinyasr-gui"
+          BIN="target/${{ matrix.targets }}/release/tinyasr-gui"
           strip "$BIN" || true
 
           # 1. Portable tar.gz
@@ -141,22 +146,28 @@ jobs:
           set -euo pipefail
           mkdir -p dist stage-win
           VER="${{ steps.meta.outputs.version }}"
-          cp "target/${{ matrix.target }}/release/tinyasr-gui.exe" README.md LICENSE stage-win/
+          cp "target/${{ matrix.targets }}/release/tinyasr-gui.exe" README.md LICENSE stage-win/
           7z a -tzip "dist/tinyasr-gui-${VER}-${{ matrix.label }}.zip" ./stage-win/*
 
-      - name: Package macOS (.app bundle, .dmg & .tar.gz)
+      - name: Package macOS (.app bundle, .dmg & .tar.gz for Apple Silicon & Intel)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           VER="${{ steps.meta.outputs.version }}"
-          APP_DIR="stage-mac/TinyASR Studio.app/Contents"
-          mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
-          cp "target/${{ matrix.target }}/release/tinyasr-gui" "$APP_DIR/MacOS/tinyasr-gui"
-          chmod +x "$APP_DIR/MacOS/tinyasr-gui"
 
-          cat > "$APP_DIR/Info.plist" << EOF
+          IFS=',' read -ra TARGET_LIST <<< "${{ matrix.targets }}"
+          for target in "${TARGET_LIST[@]}"; do
+            ARCH="${target%%-*}"
+            STAGE="stage-mac-${ARCH}"
+            APP_DIR="${STAGE}/TinyASR Studio.app/Contents"
+            rm -rf "$STAGE"
+            mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
+            cp "target/${target}/release/tinyasr-gui" "$APP_DIR/MacOS/tinyasr-gui"
+            chmod +x "$APP_DIR/MacOS/tinyasr-gui"
+
+            cat > "$APP_DIR/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -185,12 +196,13 @@ jobs:
           </plist>
           EOF
 
-          tar -C stage-mac -czf "dist/tinyasr-gui-${VER}-${{ matrix.label }}.tar.gz" "TinyASR Studio.app"
-          hdiutil create -volname "TinyASR Studio" -srcfolder "stage-mac/TinyASR Studio.app" \
-            -ov -format UDZO "dist/tinyasr-gui-${VER}-${{ matrix.label }}.dmg"
+            tar -C "$STAGE" -czf "dist/tinyasr-gui-${VER}-macos-${ARCH}.tar.gz" "TinyASR Studio.app"
+            hdiutil create -volname "TinyASR Studio" -srcfolder "${STAGE}/TinyASR Studio.app" \
+              -ov -format UDZO "dist/tinyasr-gui-${VER}-macos-${ARCH}.dmg"
+          done
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: build-${{ matrix.label }}
           path: dist/*
@@ -203,7 +215,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
