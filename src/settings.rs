@@ -84,6 +84,10 @@ pub struct AppSettings {
     pub hide_on_start_writing: bool,
     pub global_hotkey_enabled: bool,
     pub global_hotkey: String,
+
+    // Updates
+    pub auto_check_updates: bool,
+    pub skipped_update_version: String,
 }
 
 impl Default for AppSettings {
@@ -116,6 +120,8 @@ impl Default for AppSettings {
             hide_on_start_writing: true,
             global_hotkey_enabled: true,
             global_hotkey: "Ctrl+Shift+Space".to_string(),
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
         }
     }
 }

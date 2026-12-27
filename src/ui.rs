@@ -9,6 +9,11 @@ use crate::settings::{
     delete_model_from_disk, discover_models_for_settings, first_installed_model,
     inspect_local_tzf_file, validate_local_vad_file,
 };
+use crate::updater::{
+    CURRENT_VERSION, PendingChangelog, ReleaseInfo, UpdateCheckResult, UpdateProgress,
+    can_self_update, check_for_update, download_and_install_update, spawn_relaunch,
+    take_pending_changelog,
+};
 use dioxus::desktop::tao::keyboard::ModifiersState;
 use dioxus::desktop::trayicon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use dioxus::desktop::trayicon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -690,6 +695,15 @@ pub fn App() -> Element {
     let mut dl_progress = use_signal(|| Option::<DownloadProgress>::None);
     let mut dl_cancel = use_signal(|| Option::<Arc<AtomicBool>>::None);
 
+    // Self-update & post-update "What's New" modal state
+    let mut available_update = use_signal(|| Option::<ReleaseInfo>::None);
+    let mut update_checking = use_signal(|| false);
+    let mut update_up_to_date = use_signal(|| false);
+    let mut update_progress = use_signal(|| Option::<UpdateProgress>::None);
+    let mut update_cancel = use_signal(|| Option::<Arc<AtomicBool>>::None);
+    let mut changelog_modal = use_signal(take_pending_changelog);
+    let self_update_writable = use_hook(can_self_update);
+
     let tray_state = use_hook(|| {
         Rc::new(RefCell::new(init_system_tray(
             &settings.read(),
@@ -864,6 +878,21 @@ pub fn App() -> Element {
             }
         });
     }
+
+    // Automatic startup check for newer GitHub releases (non-blocking)
+    use_future(move || async move {
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let auto = settings.read().auto_check_updates;
+        if !auto {
+            return;
+        }
+        if let Ok(UpdateCheckResult::UpdateAvailable(info)) = check_for_update().await {
+            let skipped = settings.read().skipped_update_version.clone();
+            if skipped != info.version {
+                available_update.set(Some(info));
+            }
+        }
+    });
 
     // Listen for single-instance CLI / IPC events (`--toggle`, `--show`, `--quit`, etc.)
     {
@@ -1276,6 +1305,96 @@ pub fn App() -> Element {
         }
     };
 
+    // Manual update check trigger
+    let trigger_update_check = move |_| {
+        if update_checking() {
+            return;
+        }
+        error_banner.set(None);
+        update_up_to_date.set(false);
+        update_checking.set(true);
+        spawn(async move {
+            let res = check_for_update().await;
+            update_checking.set(false);
+            match res {
+                Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                    available_update.set(Some(info));
+                }
+                Ok(UpdateCheckResult::UpToDate { .. }) => {
+                    available_update.set(None);
+                    update_up_to_date.set(true);
+                }
+                Err(err) => {
+                    error_banner.set(Some(err.to_string()));
+                }
+            }
+        });
+    };
+
+    // Download, SHA-256 verify, swap binary, and relaunch
+    let start_app_update = {
+        let eng_upd = engine.clone();
+        let tray_upd = Rc::clone(&tray_state);
+        let srv_upd = ctx.ipc_server.clone();
+        move |rel: ReleaseInfo| {
+            if update_progress.read().is_some() {
+                return;
+            }
+            error_banner.set(None);
+            let lang = settings.read().ui_lang;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            update_cancel.set(Some(Arc::clone(&cancel_flag)));
+            update_progress.set(Some(UpdateProgress {
+                stage: format!("v{}…", rel.version),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_mb_s: 0.0,
+            }));
+
+            let eng = eng_upd.clone();
+            let tray = Rc::clone(&tray_upd);
+            let srv = srv_upd.clone();
+            spawn(async move {
+                let res = download_and_install_update(&rel, lang, cancel_flag, |prog| {
+                    update_progress.set(Some(prog));
+                })
+                .await;
+
+                update_progress.set(None);
+                update_cancel.set(None);
+
+                match res {
+                    Ok(exe_path) => {
+                        let _ = settings.read().save();
+                        eng.send(EngineCommand::Shutdown);
+                        if let Some(s) = srv.as_ref() {
+                            s.cleanup();
+                        }
+                        if let Ok(mut borrow) = tray.try_borrow_mut() {
+                            let _ = borrow.take();
+                        }
+                        if let Err(err) = spawn_relaunch(&exe_path) {
+                            error_banner.set(Some(err.to_string()));
+                            return;
+                        }
+                        let w = window();
+                        w.set_close_behavior(WindowCloseBehaviour::WindowCloses);
+                        w.close();
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("cancelled") {
+                            toast_msg.set(Some(tr(lang).update_cancelled.to_string()));
+                        } else {
+                            error_banner.set(Some(msg));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
     // Unslopped neutral zinc surface system + single deliberate teal accent
     let shell_bg = if dark {
         "h-screen w-screen overflow-hidden flex bg-zinc-950 text-zinc-100 select-none"
@@ -1590,7 +1709,137 @@ pub fn App() -> Element {
 
             // Main Workspace
             main { class: "flex-1 overflow-y-auto p-6 space-y-4",
-                // Active Download Progress Bar
+                // Active App Update Progress Bar
+                if let Some(uprog) = update_progress() {
+                    div {
+                        class: if dark {
+                            "rounded-xl border border-teal-500/40 bg-zinc-900 p-4 space-y-2"
+                        } else {
+                            "rounded-xl border border-teal-300 bg-teal-50/60 p-4 space-y-2"
+                        },
+                        div { class: "flex items-center justify-between gap-4",
+                            div { class: "text-xs font-medium flex items-center gap-2",
+                                IconDownload {}
+                                span { "{uprog.stage}" }
+                            }
+                            div { class: "flex items-center gap-3",
+                                if uprog.downloaded_bytes > 0 {
+                                    span { dir: "ltr", class: "font-mono tabular-nums text-xs {muted_txt}",
+                                        if let Some(total) = uprog.total_bytes {
+                                            "{(uprog.downloaded_bytes as f32 / 1_048_576.0):.1} / {(total as f32 / 1_048_576.0):.1} MiB ({uprog.percent():.0}%)"
+                                        } else {
+                                            "{(uprog.downloaded_bytes as f32 / 1_048_576.0):.1} MiB"
+                                        }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "rounded-md border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 px-2.5 py-1 text-xs font-medium text-red-400 cursor-pointer",
+                                    onclick: move |_| {
+                                        if let Some(flag) = update_cancel.read().as_ref() {
+                                            flag.store(true, Ordering::Relaxed);
+                                        }
+                                    },
+                                    "{s.cancel}"
+                                }
+                            }
+                        }
+                        div {
+                            class: if dark {
+                                "h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden"
+                            } else {
+                                "h-1.5 w-full rounded-full bg-teal-200 overflow-hidden"
+                            },
+                            div {
+                                class: "h-full rounded-full bg-teal-500 transition-all duration-100",
+                                style: "width: {uprog.percent():.1}%;",
+                            }
+                        }
+                    }
+                } else if let Some(rel) = available_update() {
+                    // Newer GitHub Release Available Banner
+                    div {
+                        class: if dark {
+                            "rounded-xl border border-teal-500/40 bg-zinc-900/90 p-4 space-y-2.5"
+                        } else {
+                            "rounded-xl border border-teal-300 bg-teal-50/70 p-4 space-y-2.5"
+                        },
+                        div { class: "flex flex-wrap items-center justify-between gap-3",
+                            div { class: "space-y-0.5",
+                                div { class: "flex items-center gap-2 text-xs font-semibold",
+                                    span { "{s.update_available_title}" }
+                                    span { dir: "ltr", class: "rounded bg-teal-500/15 px-1.5 py-0.5 font-mono text-[11px] text-teal-400",
+                                        "v{CURRENT_VERSION} → v{rel.version}"
+                                    }
+                                }
+                                if !self_update_writable || rel.asset_url.is_none() {
+                                    p { class: "text-[11px] {muted_txt}", "{s.update_readonly_hint}" }
+                                }
+                            }
+                            div { class: "flex flex-wrap items-center gap-2",
+                                if self_update_writable && rel.asset_url.is_some() {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 px-3 py-1.5 text-xs font-medium text-white cursor-pointer transition-colors duration-150",
+                                        onclick: {
+                                            let mut do_upd = start_app_update.clone();
+                                            let r = rel.clone();
+                                            move |_| do_upd(r.clone())
+                                        },
+                                        IconDownload {}
+                                        span { "{s.update_now}" }
+                                    }
+                                } else {
+                                    a {
+                                        href: "{rel.html_url}",
+                                        class: "inline-flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 px-3 py-1.5 text-xs font-medium text-white cursor-pointer transition-colors duration-150",
+                                        "{s.update_open_release} ↗"
+                                    }
+                                }
+                                if !rel.notes.trim().is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        class: "{btn_secondary}",
+                                        onclick: {
+                                            let r = rel.clone();
+                                            move |_| {
+                                                changelog_modal.set(Some(PendingChangelog {
+                                                    version: r.version.clone(),
+                                                    notes: r.notes.clone(),
+                                                    release_url: r.html_url.clone(),
+                                                }));
+                                            }
+                                        },
+                                        "{s.update_view_notes}"
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "{btn_secondary}",
+                                    onclick: {
+                                        let mut apply = apply_settings.clone();
+                                        let ver = rel.version.clone();
+                                        move |_| {
+                                            let mut next = settings.read().clone();
+                                            next.skipped_update_version = ver.clone();
+                                            apply(next);
+                                            available_update.set(None);
+                                        }
+                                    },
+                                    "{s.update_skip_version}"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "{btn_secondary}",
+                                    onclick: move |_| available_update.set(None),
+                                    "{s.dismiss}"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Active Model Download Progress Bar
                 if let Some(prog) = dl_progress() {
                     div {
                         class: if dark {
@@ -2832,6 +3081,41 @@ pub fn App() -> Element {
                             }
 
                             p { class: "mt-4 text-xs leading-relaxed {muted_txt}", "{s.about_body}" }
+
+                            // Software Updates Control Row
+                            div { class: "mt-4 pt-4 border-t {divider_cls} flex flex-wrap items-center justify-between gap-3",
+                                label { class: "flex items-center gap-2.5 cursor-pointer",
+                                    input {
+                                        r#type: "checkbox",
+                                        class: "h-4 w-4 accent-teal-500 cursor-pointer",
+                                        checked: cur_settings.auto_check_updates,
+                                        onchange: {
+                                            let mut apply = apply_settings.clone();
+                                            move |ev| {
+                                                let mut next = settings.read().clone();
+                                                next.auto_check_updates = ev.checked();
+                                                apply(next);
+                                            }
+                                        }
+                                    }
+                                    div {
+                                        div { class: "text-xs font-medium", "{s.update_auto_check_title}" }
+                                        div { class: "text-[11px] {muted_txt}", "{s.update_auto_check_desc}" }
+                                    }
+                                }
+                                div { class: "flex items-center gap-2.5",
+                                    if update_up_to_date() {
+                                        span { class: "text-xs text-teal-400 font-medium", "{s.update_up_to_date}" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: update_checking() || update_progress.read().is_some(),
+                                        class: "{btn_secondary}",
+                                        onclick: trigger_update_check,
+                                        if update_checking() { "{s.update_checking}" } else { "{s.update_check_btn}" }
+                                    }
+                                }
+                            }
                         }
 
                         div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
@@ -2882,6 +3166,86 @@ pub fn App() -> Element {
                             }
                         }
                     },
+                }
+            }
+
+            // Post-Update / Release Notes Pop-up Modal
+            if let Some(cl) = changelog_modal() {
+                div {
+                    class: "fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-5",
+                    onclick: move |_| changelog_modal.set(None),
+                    div {
+                        class: if dark {
+                            "w-full max-w-xl max-h-[82vh] flex flex-col rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-100 shadow-2xl overflow-hidden"
+                        } else {
+                            "w-full max-w-xl max-h-[82vh] flex flex-col rounded-xl border border-zinc-200 bg-white text-zinc-900 shadow-2xl overflow-hidden"
+                        },
+                        onclick: move |ev| ev.stop_propagation(),
+
+                        // Modal Header
+                        div { class: "px-5 py-4 border-b {divider_cls} flex items-center justify-between gap-3",
+                            div { class: "space-y-0.5",
+                                div { class: "flex items-center gap-2",
+                                    h2 { class: "text-base font-semibold tracking-tight", "{s.changelog_modal_title}" }
+                                    span { dir: "ltr", class: "rounded bg-teal-500/15 px-2 py-0.5 font-mono text-xs text-teal-400",
+                                        "v{cl.version}"
+                                    }
+                                }
+                                p { class: "text-xs {muted_txt}", "{s.changelog_modal_subtitle}" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "{btn_secondary}",
+                                onclick: move |_| changelog_modal.set(None),
+                                "{s.dismiss}"
+                            }
+                        }
+
+                        // Scrollable Release Notes Body (supports mixed English & Persian RTL lines cleanly)
+                        div { class: "flex-1 overflow-y-auto px-5 py-4 space-y-2 select-text text-xs leading-relaxed",
+                            for (idx, line) in cl.notes.lines().enumerate() {
+                                {
+                                    let trimmed = line.trim();
+                                    if trimmed.is_empty() {
+                                        rsx! { div { key: "{idx}", class: "h-1" } }
+                                    } else if let Some(h) = trimmed.strip_prefix("### ") {
+                                        rsx! { h4 { key: "{idx}", dir: "auto", class: "text-xs font-semibold pt-2 text-teal-400", "{h}" } }
+                                    } else if let Some(h) = trimmed.strip_prefix("## ") {
+                                        rsx! { h3 { key: "{idx}", dir: "auto", class: "text-sm font-semibold pt-2 border-b {divider_cls} pb-1", "{h}" } }
+                                    } else if let Some(h) = trimmed.strip_prefix("# ") {
+                                        rsx! { h2 { key: "{idx}", dir: "auto", class: "text-sm font-bold pt-1", "{h}" } }
+                                    } else if trimmed == "---" {
+                                        rsx! { hr { key: "{idx}", class: "my-2 border-t {divider_cls}" } }
+                                    } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+                                        rsx! {
+                                            div { key: "{idx}", dir: "auto", class: "flex items-start gap-2 {muted_txt}",
+                                                span { class: "text-teal-500 mt-0.5", "•" }
+                                                span { "{item}" }
+                                            }
+                                        }
+                                    } else {
+                                        rsx! { p { key: "{idx}", dir: "auto", class: "{muted_txt}", "{trimmed}" } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Modal Footer
+                        div { class: "px-5 py-3.5 border-t {divider_cls} flex items-center justify-between gap-3",
+                            a {
+                                href: "{cl.release_url}",
+                                dir: "ltr",
+                                class: "{btn_secondary}",
+                                "{s.changelog_modal_github}"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "rounded-lg bg-teal-600 hover:bg-teal-500 px-4 py-2 text-xs font-medium text-white cursor-pointer transition-colors duration-150",
+                                onclick: move |_| changelog_modal.set(None),
+                                "{s.changelog_modal_close}"
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -217,6 +217,24 @@ pub struct Strings {
     pub toast_mics_refreshed: &'static str,
     pub toast_vad_ready: &'static str,
     pub toast_cmd_copied: &'static str,
+
+    // Self-Update & Post-Update Changelog Modal
+    pub update_available_title: &'static str,
+    pub update_now: &'static str,
+    pub update_open_release: &'static str,
+    pub update_view_notes: &'static str,
+    pub update_skip_version: &'static str,
+    pub update_check_btn: &'static str,
+    pub update_checking: &'static str,
+    pub update_up_to_date: &'static str,
+    pub update_auto_check_title: &'static str,
+    pub update_auto_check_desc: &'static str,
+    pub update_readonly_hint: &'static str,
+    pub update_cancelled: &'static str,
+    pub changelog_modal_title: &'static str,
+    pub changelog_modal_subtitle: &'static str,
+    pub changelog_modal_close: &'static str,
+    pub changelog_modal_github: &'static str,
 }
 
 pub const EN_STRINGS: Strings = Strings {
@@ -401,6 +419,23 @@ pub const EN_STRINGS: Strings = Strings {
     toast_mics_refreshed: "Audio input list updated.",
     toast_vad_ready: "Silero VAD is ready.",
     toast_cmd_copied: "Copied `tinyasr-gui --toggle` to clipboard.",
+
+    update_available_title: "Update available",
+    update_now: "Update & restart",
+    update_open_release: "Open release page",
+    update_view_notes: "Release notes",
+    update_skip_version: "Skip version",
+    update_check_btn: "Check for updates",
+    update_checking: "Checking…",
+    update_up_to_date: "You are on the latest version.",
+    update_auto_check_title: "Check for updates on startup",
+    update_auto_check_desc: "Notify automatically when a new release is published on GitHub",
+    update_readonly_hint: "Installed in a system-managed directory — update via your package manager or download from GitHub.",
+    update_cancelled: "Update cancelled.",
+    changelog_modal_title: "What's new in",
+    changelog_modal_subtitle: "TinyASR Studio has been updated successfully.",
+    changelog_modal_close: "Got it",
+    changelog_modal_github: "View on GitHub ↗",
 };
 
 pub const FA_STRINGS: Strings = Strings {
@@ -585,6 +620,23 @@ pub const FA_STRINGS: Strings = Strings {
     toast_mics_refreshed: "لیست میکروفون‌ها به‌روزرسانی شد.",
     toast_vad_ready: "مدل Silero VAD آماده استفاده است.",
     toast_cmd_copied: "دستور `tinyasr-gui --toggle` در کلیپ‌بورد کپی شد.",
+
+    update_available_title: "نسخه جدید موجود است",
+    update_now: "به‌روزرسانی و راه‌اندازی مجدد",
+    update_open_release: "مشاهده صفحه انتشار",
+    update_view_notes: "تغییرات نسخه",
+    update_skip_version: "نادیده گرفتن این نسخه",
+    update_check_btn: "بررسی به‌روزرسانی",
+    update_checking: "در حال بررسی…",
+    update_up_to_date: "شما از آخرین نسخه برنامه استفاده می‌کنید.",
+    update_auto_check_title: "بررسی خودکار به‌روزرسانی هنگام اجرا",
+    update_auto_check_desc: "اطلاع‌رسانی خودکار هنگام انتشار نسخه جدید در گیت‌هاب",
+    update_readonly_hint: "برنامه در مسیر سیستمی نصب شده است — از طریق مدیر بسته سیستم به‌روزرسانی کنید یا از گیت‌هاب دریافت نمایید.",
+    update_cancelled: "به‌روزرسانی لغو شد.",
+    changelog_modal_title: "تغییرات نسخه",
+    changelog_modal_subtitle: "نرم‌افزار TinyASR Studio با موفقیت به‌روزرسانی شد.",
+    changelog_modal_close: "متوجه شدم",
+    changelog_modal_github: "مشاهده در گیت‌هاب ↗",
 };
 
 pub fn tr(lang: UiLanguage) -> &'static Strings {

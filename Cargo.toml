@@ -1,6 +1,6 @@
 [package]
 name = "tinyasr-gui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Hr-ArshA <https://github.com/Hr-ArshA>"]
 description = "Desktop voice-to-text & universal program dictation GUI powered by Rust, Tailwind CSS, and tinyasr."
@@ -19,6 +19,10 @@ dioxus = { version = "0.7", features = ["desktop"] }
 encre-css = ">=0.14"
 cpal = ">=0.15"
 flate2 = "1.1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+semver = "1"
 arboard = "3.7"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0", features = ["derive"] }

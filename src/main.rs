@@ -12,6 +12,7 @@ mod ipc;
 mod settings;
 mod typer;
 mod ui;
+mod updater;
 
 use crate::engine::EngineHandle;
 use crate::icon::generate_rgba_icon;
@@ -117,6 +118,7 @@ fn main() {
     }
 
     configure_linux_webkit_env();
+    updater::cleanup_old_binary_on_startup();
 
     let initial_settings = AppSettings::load();
     let live_settings = Arc::new(RwLock::new(initial_settings.clone()));
