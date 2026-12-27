@@ -110,3 +110,29 @@ pub fn generate_rgba_icon(size: u32, active: bool) -> Vec<u8> {
     }
     rgba
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_expected_rgba_buffers_for_idle_and_active_icons() {
+        for size in [32u32, 64u32] {
+            let idle = generate_rgba_icon(size, false);
+            let active = generate_rgba_icon(size, true);
+
+            assert_eq!(idle.len(), (size * size * 4) as usize);
+            assert_eq!(active.len(), (size * size * 4) as usize);
+            assert_ne!(idle, active, "active recording icon must differ from idle");
+
+            // Corner pixel (0,0) lies outside the rounded squircle -> fully transparent
+            assert_eq!(idle[3], 0);
+            assert_eq!(active[3], 0);
+
+            // Center pixel lies inside the microphone capsule -> opaque bright white
+            let center = (((size / 2) * size + (size / 2)) * 4) as usize;
+            assert_eq!(idle[center + 3], 255);
+            assert!(idle[center] >= 200);
+        }
+    }
+}

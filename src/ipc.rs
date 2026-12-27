@@ -605,8 +605,65 @@ mod tests {
         assert_eq!(show, "shown");
         assert_eq!(ui_rx.try_recv().ok(), Some(IpcUiEvent::ShowWindow));
 
+        let stop = platform::send_request_to(&sock, IpcRequest::Stop).unwrap();
+        assert_eq!(stop, "stopped");
+
+        let quit = platform::send_request_to(&sock, IpcRequest::Quit).unwrap();
+        assert_eq!(quit, "quitting");
+        assert_eq!(ui_rx.try_recv().ok(), Some(IpcUiEvent::Quit));
+
         drop(server);
         assert!(!sock.exists(), "socket file should be removed on drop");
+        engine.send(EngineCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_wire_protocol_roundtrips_all_requests_and_rejects_unknown() {
+        for req in [
+            IpcRequest::Toggle,
+            IpcRequest::Start,
+            IpcRequest::Stop,
+            IpcRequest::Status,
+            IpcRequest::ShowWindow,
+            IpcRequest::Quit,
+        ] {
+            let wire = format!("  {} \n", req.as_wire());
+            assert_eq!(IpcRequest::from_wire(&wire), Some(req));
+        }
+        assert_eq!(IpcRequest::from_wire("unknown"), None);
+        assert_eq!(IpcRequest::from_wire(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ipc_recovers_from_stale_socket_file() {
+        let dir = std::env::temp_dir().join(format!("tinyasr-ipc-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("tinyasr-gui.sock");
+
+        // Leave behind a dead/stale socket file
+        std::fs::write(&sock, b"stale").unwrap();
+        assert!(sock.exists());
+
+        let settings = AppSettings {
+            custom_models_dir: dir.join("empty").to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+        let engine = EngineHandle::spawn(settings.clone());
+        let live_settings = Arc::new(RwLock::new(settings));
+        let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server =
+            platform::IpcServerHandle::start_at(sock.clone(), engine.clone(), live_settings, ui_tx)
+                .unwrap();
+        assert_eq!(
+            platform::send_request_to(&sock, IpcRequest::Status).unwrap(),
+            "no-model"
+        );
+
+        drop(server);
         engine.send(EngineCommand::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
     }

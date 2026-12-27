@@ -743,3 +743,62 @@ pub fn language_display_name_i18n(code: &str, ui_lang: UiLanguage) -> String {
         (None, _) => name.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_language_serializes_and_toggles_cleanly() {
+        assert_eq!(serde_json::to_string(&UiLanguage::En).unwrap(), "\"en\"");
+        assert_eq!(serde_json::to_string(&UiLanguage::Fa).unwrap(), "\"fa\"");
+        assert_eq!(
+            serde_json::from_str::<UiLanguage>("\"fa\"").unwrap(),
+            UiLanguage::Fa
+        );
+        assert_eq!(UiLanguage::Fa.toggle(), UiLanguage::En);
+    }
+
+    #[test]
+    fn catalog_titles_and_language_subtags_exist_in_english_and_persian() {
+        let known_files = [
+            "en-fa.tzf",
+            "en-ru-uk.tzf",
+            "en-es-it-pt.tzf",
+            "fr-de.tzf",
+            "ar.tzf",
+            "zh.tzf",
+            "tr-az.tzf",
+            "hi-mr-ur.tzf",
+            "id-ms.tzf",
+            "uz.tzf",
+            "en-km.tzf",
+        ];
+        for file in known_files {
+            assert!(model_catalog_title(file, UiLanguage::En).is_some());
+            assert!(model_catalog_title(file, UiLanguage::Fa).is_some());
+        }
+        assert!(model_catalog_title("unknown.tzf", UiLanguage::En).is_none());
+
+        assert_eq!(
+            language_display_name_i18n("zh-Hans", UiLanguage::En),
+            "Chinese — Simplified"
+        );
+        assert_eq!(
+            language_display_name_i18n("zh-Hans", UiLanguage::Fa),
+            "چینی — ساده‌شده"
+        );
+        assert_eq!(
+            language_display_name_i18n("uz-Cyrl", UiLanguage::Fa),
+            "ازبکی — سیریلیک"
+        );
+        assert_eq!(
+            language_display_name_i18n("auto", UiLanguage::En),
+            EN_STRINGS.auto_detect_all
+        );
+        assert_eq!(
+            language_display_name_i18n("", UiLanguage::Fa),
+            FA_STRINGS.auto_detect_all
+        );
+    }
+}

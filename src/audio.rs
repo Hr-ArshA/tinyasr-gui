@@ -368,4 +368,43 @@ mod tests {
         // Should be within 1 sample of 16,000
         assert!((total_out as isize - 16_000).abs() <= 2, "got {total_out}");
     }
+
+    #[test]
+    fn resampler_16k_passthrough_and_44100_to_16k_preserve_frames() {
+        let mut r16 = Resampler16k::new(16_000);
+        let mut frames = Vec::new();
+        r16.push_mono(&vec![0.5f32; 1280], |f| frames.push(f));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].len(), 640);
+        assert!((frames[0][0] - 0.5).abs() < 1e-6);
+        assert!(r16.flush().is_none());
+
+        let mut r44 = Resampler16k::new(44_100);
+        let mut out_44 = 0usize;
+        for _ in 0..100 {
+            r44.push_mono(&vec![0.1f32; 441], |f| {
+                assert_eq!(f.len(), 640);
+                out_44 += f.len();
+            });
+        }
+        if let Some(rem) = r44.flush() {
+            out_44 += rem.len();
+        }
+        assert!((out_44 as isize - 16_000).abs() <= 3, "got {out_44}");
+    }
+
+    #[test]
+    fn live_audio_params_clamps_gain_and_converts_noise_gate_db() {
+        let p = LiveAudioParams::new(1.0, -80.0);
+        assert_eq!(p.gain(), 1.0);
+        assert_eq!(p.gate_linear(), 0.0);
+
+        p.set_gain_and_gate(10.0, -40.0);
+        assert_eq!(p.gain(), 6.0);
+        assert!((p.gate_linear() - 0.01).abs() < 1e-5);
+
+        p.set_gain_and_gate(0.01, -90.0);
+        assert_eq!(p.gain(), 0.1);
+        assert_eq!(p.gate_linear(), 0.0);
+    }
 }

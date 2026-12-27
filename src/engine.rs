@@ -727,3 +727,68 @@ fn handle_asr_events(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn engine_status_helpers_and_rms_db_scale_work_correctly() {
+        assert!(!EngineStatus::Idle.is_listening());
+        assert!(!EngineStatus::NoModelInstalled.is_writing_external());
+        assert!(EngineStatus::Listening(SessionMode::TestPreviewOnly).is_listening());
+        assert!(!EngineStatus::Listening(SessionMode::TestPreviewOnly).is_writing_external());
+        assert!(EngineStatus::Listening(SessionMode::WriteExternal).is_listening());
+        assert!(EngineStatus::Listening(SessionMode::WriteExternal).is_writing_external());
+
+        let empty_dir =
+            std::env::temp_dir().join(format!("tinyasr-eng-rms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty_dir);
+        let s = AppSettings {
+            custom_models_dir: empty_dir.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+        let handle = EngineHandle::spawn(s);
+        let (db, pct) = handle.current_rms_db();
+        assert_eq!(db, -80.0);
+        assert_eq!(pct, 0.0);
+
+        // Sending Start/Toggle/Clear/Stop when no model is installed keeps status NoModelInstalled
+        assert!(handle.send(EngineCommand::ToggleWriteExternal));
+        assert!(handle.send(EngineCommand::ClearTranscript));
+        assert!(handle.send(EngineCommand::Stop));
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            handle.read_snapshot().status,
+            EngineStatus::NoModelInstalled
+        );
+        assert!(handle.send(EngineCommand::Shutdown));
+    }
+
+    #[test]
+    fn read_maybe_gzip_exact_handles_plain_gzip_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!("tinyasr-eng-gz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"tinyasr-binary-test-payload";
+        let plain = dir.join("plain.bin");
+        fs::write(&plain, payload).unwrap();
+        assert_eq!(read_maybe_gzip_exact(&plain).unwrap(), payload);
+
+        let gz = dir.join("packed.bin.gz");
+        {
+            let f = fs::File::create(&gz).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(read_maybe_gzip_exact(&gz).unwrap(), payload);
+        assert!(read_maybe_gzip_exact(&dir.join("missing.bin")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

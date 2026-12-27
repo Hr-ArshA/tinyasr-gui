@@ -356,4 +356,35 @@ mod tests {
                 .any(|u| u == "https://dkaraush.github.io/tinyasr/models/en-fa.tzf.gz")
         );
     }
+
+    #[test]
+    fn candidate_urls_support_forks_mirrors_and_empty_fallback() {
+        let fork = candidate_model_urls("https://github.com/alice/my-asr.git/", "fa.tzf.gz");
+        assert_eq!(
+            fork[0],
+            "https://raw.githubusercontent.com/alice/my-asr/main/models/fa.tzf.gz"
+        );
+        assert!(!fork.iter().any(|u| u.contains("dkaraush.github.io")));
+
+        let mirror = candidate_model_urls("https://cdn.example.org/models/", "fa.tzf.gz");
+        assert_eq!(mirror, vec!["https://cdn.example.org/models/fa.tzf.gz"]);
+
+        let fallback = candidate_model_urls("   ", "en-fa.tzf.gz");
+        assert!(fallback[0].contains("dkaraush/tinyasr"));
+    }
+
+    #[test]
+    fn download_progress_percent_clamps_and_handles_missing_total() {
+        let make = |dl, total| DownloadProgress {
+            model_file: "en-fa.tzf".into(),
+            stage_label: String::new(),
+            downloaded_bytes: dl,
+            total_bytes: total,
+            speed_mb_s: 1.0,
+        };
+        assert_eq!(make(0, None).percent(), 0.0);
+        assert_eq!(make(50, Some(0)).percent(), 0.0);
+        assert!((make(50, Some(200)).percent() - 25.0).abs() < 1e-4);
+        assert_eq!(make(500, Some(200)).percent(), 100.0);
+    }
 }

@@ -727,4 +727,67 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn settings_serde_defaults_backward_compatibly_and_resolves_side_by_side_vad() {
+        // Legacy/partial JSON missing newer fields must deserialize with sensible defaults
+        let parsed: AppSettings = serde_json::from_str(r#"{"dark_mode": false}"#).unwrap();
+        assert!(!parsed.dark_mode);
+        assert!(parsed.auto_check_updates);
+        assert_eq!(parsed.ui_lang, UiLanguage::En);
+        assert_eq!(parsed.repo_url, DEFAULT_REPO_URL);
+
+        let dir = std::env::temp_dir().join(format!("tinyasr-vad-res-{}", std::process::id()));
+        let ext_dir = dir.join("user-models");
+        let managed_dir = dir.join("managed");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&managed_dir).unwrap();
+
+        let ext_model = ext_dir.join("my-fa.tzf");
+        fs::write(&ext_model, build_minimal_tzf4_bytes(&["fa"])).unwrap();
+
+        let mut s = AppSettings {
+            custom_models_dir: managed_dir.to_string_lossy().to_string(),
+            custom_model_paths: vec![ext_model.to_string_lossy().to_string()],
+            model_file: ext_model.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+
+        // Model exists, but VAD is not present yet
+        assert!(s.resolve_asr_model_path().is_some());
+        assert!(!s.has_vad_available());
+        assert!(!s.has_selected_model_on_disk());
+
+        // Place silero_vad.onnx side-by-side next to external local model
+        let side_vad = ext_dir.join("silero_vad.onnx");
+        fs::write(&side_vad, b"dummy-vad").unwrap();
+        assert_eq!(s.resolve_vad_path().as_deref(), Some(side_vad.as_path()));
+        assert!(s.has_selected_model_on_disk());
+
+        // Custom VAD path takes highest priority over side-by-side VAD
+        let explicit_vad = dir.join("custom_silero.onnx.gz");
+        fs::write(&explicit_vad, b"dummy-vad-gz").unwrap();
+        s.custom_vad_path = explicit_vad.to_string_lossy().to_string();
+        assert_eq!(
+            s.resolve_vad_path().as_deref(),
+            Some(explicit_vad.as_path())
+        );
+
+        let catalog = discover_models_for_settings(&s);
+        let first = &catalog[0];
+        assert!(first.is_user_local);
+        assert!(first.available_on_disk);
+        assert_eq!(first.langs, vec!["fa".to_string()]);
+
+        // delete_model_from_disk removes both plain and .gz variants
+        let plain_m = managed_dir.join("en-fa.tzf");
+        let gz_m = managed_dir.join("en-fa.tzf.gz");
+        fs::write(&plain_m, b"a").unwrap();
+        fs::write(&gz_m, b"b").unwrap();
+        delete_model_from_disk(&managed_dir, "en-fa.tzf").unwrap();
+        assert!(!plain_m.exists() && !gz_m.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

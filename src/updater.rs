@@ -642,6 +642,55 @@ mod tests {
             "pending changelog should only be shown once"
         );
 
+        // Stale pending changelog for a different version is discarded and returns None
+        save_pending_changelog(&changelog_path, &pending).unwrap();
+        assert!(take_pending_changelog_at(&changelog_path, "0.2.0").is_none());
+        assert!(!changelog_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_windows_binary_from_zip_archive_and_computes_progress() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!("tinyasr-upd-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"MZ-fake-tinyasr-windows-exe";
+        let zip_path = dir.join("tinyasr-gui-0.3.0-windows-x86_64.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("README.md", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"# TinyASR").unwrap();
+            writer
+                .start_file("tinyasr-gui.exe", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(payload).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let extracted = dir.join("tinyasr-gui.exe.new");
+        extract_binary_from_zip(&zip_path, &extracted).unwrap();
+        assert_eq!(fs::read(&extracted).unwrap(), payload);
+
+        let asset = expected_asset_name("v0.3.0").unwrap();
+        assert!(asset.starts_with("tinyasr-gui-0.3.0-"));
+        assert!(asset.ends_with(".tar.gz") || asset.ends_with(".zip"));
+
+        let prog = UpdateProgress {
+            stage: "Downloading".into(),
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            speed_mb_s: 2.0,
+        };
+        assert!((prog.percent() - 50.0).abs() < 1e-4);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

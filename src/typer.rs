@@ -1025,4 +1025,47 @@ mod tests {
         let events = build_win_unicode_inputs("سلام");
         assert_eq!(events.len(), 8); // 4 UTF-16 code units * (down + up)
     }
+
+    #[test]
+    fn active_window_detects_terminals_and_formats_bilingual_labels() {
+        let term = ActiveWindowInfo {
+            window_id: 1,
+            title: "zsh".into(),
+            wm_class: "Alacritty".into(),
+            pid: Some(42),
+            is_self: false,
+        };
+        assert!(term.is_terminal());
+        assert_eq!(term.display_label_i18n(UiLanguage::En), "zsh (Alacritty)");
+
+        let browser = ActiveWindowInfo {
+            window_id: 2,
+            title: "Firefox".into(),
+            wm_class: "firefox".into(),
+            pid: Some(99),
+            is_self: false,
+        };
+        assert!(!browser.is_terminal());
+
+        let self_win = ActiveWindowInfo {
+            is_self: true,
+            ..ActiveWindowInfo::default()
+        };
+        assert_eq!(
+            self_win.display_label_i18n(UiLanguage::En),
+            tr(UiLanguage::En).self_window_label
+        );
+        assert_eq!(
+            self_win.display_label_i18n(UiLanguage::Fa),
+            tr(UiLanguage::Fa).self_window_label
+        );
+
+        let ellipsis = vec![tinyasr::Word {
+            text: "wait...".into(),
+            start: 0.0,
+            end: 0.3,
+            join: false,
+        }];
+        assert_eq!(format_words(&ellipsis, true), "wait...");
+    }
 }
